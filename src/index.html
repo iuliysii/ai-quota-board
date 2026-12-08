@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AI Quota Board</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body class="board">
+  <header class="top" data-tauri-drag-region>
+    <div class="brand" data-tauri-drag-region><span class="logo"></span>AI Quota Board</div>
+    <div class="actions">
+      <label class="switch" title="Show simulated, accelerated data"><input type="checkbox" id="demoToggle" /><span>Demo</span></label>
+      <button id="pinBtn" class="icon-btn" title="Pin (don't hide when focus is lost)">📌</button>
+      <button id="settingsBtn" class="icon-btn" title="Settings">�?/button>
+      <button id="closeBtn" class="icon-btn" title="Hide">�?/button>
+    </div>
+  </header>
+
+  <section id="settings" class="settings hidden">
+    <label><input type="checkbox" id="optCapsule" /> Show task capsule on hook events</label>
+    <label><input type="checkbox" id="optUnofficial" /> Allow "Unofficial API" source mode (opt-in, ToS risk)</label>
+    <p class="muted small">Unofficial API mode is a placeholder in this MVP. No network requests are made.</p>
+    <p class="muted">Hook server: <code id="hookAddr">127.0.0.1:47831</code> <span id="hookState" class="dot" title="Checking"></span></p>
+    <p class="muted small">POST /task {source,title,status,progress} · POST /quota {provider,remaining,resetAt}</p>
+    <button id="resetAll" class="btn ghost small" type="button">Reset local data</button>
+  </section>
+
+  <main id="cards" class="cards"></main>
+
+  <footer class="foot">No cookies · No keys/tokens · Zero telemetry · Data stays on this device</footer>
+  <script src="app.js"></script>
+</body>
+</html>

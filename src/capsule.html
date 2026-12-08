@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en" class="capsule-html">
+<head>
+  <meta charset="utf-8" />
+  <title>Task Capsule</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body class="capsule-body">
+  <div id="capsule" class="capsule idle" data-tauri-drag-region>
+    <span class="cap-dot" data-tauri-drag-region></span>
+    <div class="cap-text" data-tauri-drag-region>
+      <div class="cap-title" id="capTitle" data-tauri-drag-region>Idle</div>
+      <div class="cap-sub" id="capSub" data-tauri-drag-region>No active tasks</div>
+    </div>
+    <span class="cap-count" id="capCount" data-tauri-drag-region></span>
+    <button class="cap-btn" id="capOpen" title="Open quota board">�?/button>
+    <button class="cap-btn" id="capClose" title="Hide capsule">�?/button>
+    <div class="cap-progress" data-tauri-drag-region><div id="capBar"></div></div>
+  </div>
+  <script src="capsule.js"></script>
+</body>
+</html>

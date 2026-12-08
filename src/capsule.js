@@ -1,0 +1,83 @@
+'use strict';
+// Floating task capsule. Driven by "task-update" events from the local hook server
+// (POST /task on 127.0.0.1:47831) or from demo mode in the board window.
+
+const T = window.__TAURI__;
+const invoke = (cmd, args) => (T ? T.core.invoke(cmd, args) : Promise.resolve(null)).catch(() => null);
+const $ = (id) => document.getElementById(id);
+
+const PRIORITY = { waiting_approval: 3, running: 2, completed: 1 };
+const LABEL = { waiting_approval: 'Waiting for approval', running: 'Running', completed: 'Completed' };
+const COMPLETED_TTL = 6000;
+const tasks = new Map(); // source -> task
+
+function capsuleEnabled() {
+  try { return JSON.parse(localStorage.getItem('qb.v1') || '{}')?.settings?.capsule !== false; } catch { return true; }
+}
+
+function upsert(t) {
+  if (!t || !PRIORITY[t.status]) return;
+  const source = String(t.source || 'hook').slice(0, 32);
+  const prev = tasks.get(source);
+  const since = prev && prev.status === t.status && prev.title === t.title ? prev.since : Date.now();
+  tasks.set(source, { ...t, source, title: String(t.title || 'Untitled task').slice(0, 120), since });
+  if (capsuleEnabled()) invoke('show_capsule');
+  render();
+}
+
+// Show the most urgent task: waiting_approval > running > completed, newest first.
+function pick() {
+  let best = null;
+  for (const t of tasks.values()) {
+    const d = best ? PRIORITY[t.status] - PRIORITY[best.status] : 1;
+    if (d > 0 || (d === 0 && t.since > best.since)) best = t;
+  }
+  return best;
+}
+
+function render() {
+  const t = pick();
+  const cap = $('capsule');
+  if (!t) {
+    cap.className = 'capsule idle';
+    $('capTitle').textContent = 'Idle';
+    $('capSub').textContent = 'No active tasks';
+    $('capBar').style.width = '0%';
+    $('capCount').textContent = '';
+    return;
+  }
+  cap.className = `capsule ${t.status}`;
+  $('capTitle').textContent = t.title; // textContent: hook input is never parsed as HTML
+  const hasPct = typeof t.progress === 'number';
+  const pct = t.status === 'running' && hasPct ? ` · ${Math.round(t.progress)}%` : '';
+  $('capSub').textContent = `${t.source} · ${LABEL[t.status]}${pct}`;
+  $('capBar').style.width = `${t.status === 'completed' ? 100 : hasPct ? t.progress : 0}%`;
+  $('capCount').textContent = tasks.size > 1 ? `+${tasks.size - 1}` : '';
+}
+
+function hideIfEmptySoon() {
+  setTimeout(() => { if (!tasks.size) invoke('hide_capsule'); }, 1500);
+}
+
+// Expire completed tasks.
+setInterval(() => {
+  const now = Date.now();
+  let changed = false;
+  for (const [k, t] of tasks) {
+    if (t.status === 'completed' && now - t.since > COMPLETED_TTL) { tasks.delete(k); changed = true; }
+  }
+  if (changed) { render(); if (!tasks.size) hideIfEmptySoon(); }
+}, 1000);
+
+$('capOpen').onclick = () => invoke('show_main');
+$('capClose').onclick = () => invoke('hide_capsule');
+
+if (T) {
+  T.event.listen('task-update', (e) => upsert(e.payload));
+  T.event.listen('task-clear', (e) => {
+    for (const [k, t] of tasks) if (!e.payload?.demo || t.demo) tasks.delete(k);
+    render();
+    if (!tasks.size) hideIfEmptySoon();
+  });
+}
+render();
