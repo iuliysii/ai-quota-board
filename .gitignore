@@ -3,3 +3,5 @@ src-tauri/target/
 src-tauri/gen/
 *.log
 .DS_Store
+src-tauri/icons/icon.ico
+dist/
