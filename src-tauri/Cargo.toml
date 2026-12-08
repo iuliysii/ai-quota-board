@@ -1,6 +1,6 @@
 [package]
 name = "ai-quota-board"
-version = "0.1.0"
+version = "0.1.1"
 description = "Windows tray board for AI quota tracking. Local-only, zero telemetry."
 license = "MIT"
 edition = "2021"

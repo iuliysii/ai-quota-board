@@ -11,9 +11,9 @@
     <div class="brand" data-tauri-drag-region><span class="logo"></span>AI Quota Board</div>
     <div class="actions">
       <label class="switch" title="Show simulated, accelerated data"><input type="checkbox" id="demoToggle" /><span>Demo</span></label>
-      <button id="pinBtn" class="icon-btn" title="Pin (don't hide when focus is lost)">📌</button>
-      <button id="settingsBtn" class="icon-btn" title="Settings">&#9881;</button>
-      <button id="closeBtn" class="icon-btn" title="Hide">&#10005;</button>
+      <button id="pinBtn" class="icon-btn" type="button" title="Pin (don't hide when focus is lost)">📌</button>
+      <button id="settingsBtn" class="icon-btn" type="button" title="Settings">&#9881;</button>
+      <button id="closeBtn" class="icon-btn" type="button" title="Hide">&#10005;</button>
     </div>
   </header>
 
@@ -21,6 +21,10 @@
     <label><input type="checkbox" id="optCapsule" /> Show task capsule on hook events</label>
     <label><input type="checkbox" id="optLive" /> Live quota (opt-in): run official <code>agy usage</code> + read Codex session log</label>
     <p class="muted small">Live mode runs the Antigravity CLI locally every 5 min (it talks to Google in your signed-in session) and reads ~/.codex session logs. The app itself makes no network requests and never reads cookies or keys.</p>
+    <div class="row live-row">
+      <button id="refreshLive" class="btn small" type="button">Refresh live now</button>
+      <span id="liveStatus" class="muted small"></span>
+    </div>
     <label><input type="checkbox" id="optUnofficial" /> Allow "Unofficial API" source mode (opt-in, ToS risk)</label>
     <p class="muted small">Unofficial API mode is a placeholder in this MVP. No network requests are made.</p>
     <p class="muted">Hook server: <code id="hookAddr">127.0.0.1:47831</code> <span id="hookState" class="dot" title="Checking"></span></p>

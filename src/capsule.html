@@ -2,6 +2,7 @@
 <html lang="en" class="capsule-html">
 <head>
   <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Task Capsule</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
@@ -13,8 +14,8 @@
       <div class="cap-sub" id="capSub" data-tauri-drag-region>No active tasks</div>
     </div>
     <span class="cap-count" id="capCount" data-tauri-drag-region></span>
-    <button class="cap-btn" id="capOpen" title="Open quota board">&#8599;</button>
-    <button class="cap-btn" id="capClose" title="Hide capsule">&#10005;</button>
+    <button class="cap-btn" id="capOpen" type="button" title="Open quota board">&#8599;</button>
+    <button class="cap-btn" id="capClose" type="button" title="Hide capsule">&#10005;</button>
     <div class="cap-progress" data-tauri-drag-region><div id="capBar"></div></div>
   </div>
   <script src="capsule.js"></script>

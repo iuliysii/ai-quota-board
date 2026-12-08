@@ -4,9 +4,14 @@
 The .ico is a build artifact, not committed as a binary; CI and local builds
 regenerate it from this script. Requires Pillow: pip install pillow
 """
+import sys
 from pathlib import Path
 
-from PIL import Image, ImageDraw
+try:
+    from PIL import Image, ImageDraw
+except ImportError:
+    print("Pillow is required: pip install pillow", file=sys.stderr)
+    sys.exit(1)
 
 S = 1024
 img = Image.new("RGBA", (S, S), (0, 0, 0, 0))
@@ -28,7 +33,9 @@ for i, w in enumerate([250, 250, 250]):
 
 out = Path(__file__).resolve().parent.parent / "src-tauri" / "icons" / "icon.ico"
 out.parent.mkdir(parents=True, exist_ok=True)
+png_out = out.parent.parent.parent / "assets" / "icon.png"
+png_out.parent.mkdir(parents=True, exist_ok=True)
 img.save(out, sizes=[(16, 16), (24, 24), (32, 32), (48, 48),
                      (64, 64), (128, 128), (256, 256)])
-img.save(out.parent.parent.parent / "assets" / "icon.png")
+img.save(png_out)
 print(f"wrote {out}")

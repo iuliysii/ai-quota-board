@@ -10,6 +10,7 @@ const PRIORITY = { waiting_approval: 3, running: 2, completed: 1 };
 const LABEL = { waiting_approval: 'Waiting for approval', running: 'Running', completed: 'Completed' };
 const COMPLETED_TTL = 6000;
 const tasks = new Map(); // source -> task
+let hideTimer = null;
 
 function capsuleEnabled() {
   try { return JSON.parse(localStorage.getItem('qb.v1') || '{}')?.settings?.capsule !== false; } catch { return true; }
@@ -17,10 +18,13 @@ function capsuleEnabled() {
 
 function upsert(t) {
   if (!t || !PRIORITY[t.status]) return;
+  clearTimeout(hideTimer);
+  hideTimer = null;
+  const now = Date.now();
   const source = String(t.source || 'hook').slice(0, 32);
   const prev = tasks.get(source);
-  const since = prev && prev.status === t.status && prev.title === t.title ? prev.since : Date.now();
-  tasks.set(source, { ...t, source, title: String(t.title || 'Untitled task').slice(0, 120), since });
+  const since = prev && prev.status === t.status && prev.title === t.title ? prev.since : now;
+  tasks.set(source, { ...t, source, title: String(t.title || 'Untitled task').slice(0, 120), since, updatedAt: now });
   if (capsuleEnabled()) invoke('show_capsule');
   render();
 }
@@ -48,15 +52,20 @@ function render() {
   }
   cap.className = `capsule ${t.status}`;
   $('capTitle').textContent = t.title; // textContent: hook input is never parsed as HTML
-  const hasPct = typeof t.progress === 'number';
-  const pct = t.status === 'running' && hasPct ? ` · ${Math.round(t.progress)}%` : '';
+  const hasPct = typeof t.progress === 'number' && Number.isFinite(t.progress);
+  const prog = hasPct ? Math.min(100, Math.max(0, t.progress)) : 0;
+  const pct = t.status === 'running' && hasPct ? ` · ${Math.round(prog)}%` : '';
   $('capSub').textContent = `${t.source} · ${LABEL[t.status]}${pct}`;
-  $('capBar').style.width = `${t.status === 'completed' ? 100 : hasPct ? t.progress : 0}%`;
+  $('capBar').style.width = `${t.status === 'completed' ? 100 : prog}%`;
   $('capCount').textContent = tasks.size > 1 ? `+${tasks.size - 1}` : '';
 }
 
 function hideIfEmptySoon() {
-  setTimeout(() => { if (!tasks.size) invoke('hide_capsule'); }, 1500);
+  clearTimeout(hideTimer);
+  hideTimer = setTimeout(() => {
+    hideTimer = null;
+    if (!tasks.size) invoke('hide_capsule');
+  }, 1500);
 }
 
 // Expire completed tasks.
@@ -64,7 +73,7 @@ setInterval(() => {
   const now = Date.now();
   let changed = false;
   for (const [k, t] of tasks) {
-    if (t.status === 'completed' && now - t.since > COMPLETED_TTL) { tasks.delete(k); changed = true; }
+    if (t.status === 'completed' && now - (t.updatedAt ?? t.since) > COMPLETED_TTL) { tasks.delete(k); changed = true; }
   }
   if (changed) { render(); if (!tasks.size) hideIfEmptySoon(); }
 }, 1000);

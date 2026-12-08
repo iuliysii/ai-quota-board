@@ -21,12 +21,14 @@ body.board { background: var(--bg); height: 100vh; display: flex; flex-direction
 .icon-btn.active { background: #3a2a14; color: var(--orange); }
 .switch { display: flex; align-items: center; gap: 4px; color: var(--muted); cursor: pointer; margin-right: 4px; }
 .switch input { accent-color: var(--orange); }
-.settings { padding: 10px 12px; border-bottom: 1px solid var(--line); display: flex; flex-direction: column; gap: 6px; background: var(--panel); }
+.settings { padding: 10px 12px; border-bottom: 1px solid var(--line); display: flex; flex-direction: column; gap: 6px; background: var(--panel); max-height: 280px; overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
 .settings label { display: flex; align-items: center; gap: 6px; }
+.live-row { justify-content: flex-start; gap: 8px; }
+.live-row #liveStatus { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--muted); vertical-align: middle; }
 .dot.on { background: var(--ok); } .dot.off { background: var(--bad); }
 
-.cards { flex: 1; overflow-y: auto; padding: 10px; display: flex; flex-direction: column; gap: 8px; }
+.cards { flex: 1; overflow-y: auto; padding: 10px; display: flex; flex-direction: column; gap: 8px; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
 .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px; display: grid; grid-template-columns: 76px 1fr; gap: 10px; align-items: center; }
 .ring-wrap { position: relative; width: 76px; height: 76px; }
 .ring { width: 76px; height: 76px; transform: rotate(-90deg); }

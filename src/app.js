@@ -32,9 +32,9 @@ const RISK = {
 
 // ---------- State ----------
 const defaults = () => ({
-  settings: { demo: false, unofficial: false, capsule: true, live: false },
+  settings: { demo: false, unofficial: false, capsule: true, live: false, pinned: false },
   providers: Object.fromEntries(PROVIDERS.map((p) => [p.id, {
-    remaining: 100, resetAt: Date.now() + p.windowH * HOUR, mode: 'manual', samples: [], detail: '',
+    remaining: 100, resetAt: Date.now() + p.windowH * HOUR, mode: 'manual', samples: [], detail: '', liveError: '',
   }])),
 });
 
@@ -43,13 +43,29 @@ function load() {
   try {
     const s = JSON.parse(localStorage.getItem(KEY) || 'null');
     if (s && s.providers) {
-      d.settings = { ...d.settings, ...s.settings };
-      for (const p of PROVIDERS) d.providers[p.id] = { ...d.providers[p.id], ...s.providers[p.id] };
+      if (s.settings && typeof s.settings === 'object') {
+        for (const k of ['demo', 'unofficial', 'capsule', 'live', 'pinned']) {
+          if (typeof s.settings[k] === 'boolean') d.settings[k] = s.settings[k];
+        }
+      }
+      for (const p of PROVIDERS) {
+        const sp = s.providers[p.id];
+        if (!sp || typeof sp !== 'object') continue;
+        const r = d.providers[p.id];
+        if (Number.isFinite(sp.remaining)) r.remaining = clamp(sp.remaining, 0, 100);
+        r.resetAt = Number.isFinite(sp.resetAt) && sp.resetAt > 0 ? sp.resetAt : null;
+        if (typeof sp.mode === 'string') r.mode = sp.mode;
+        if (typeof sp.detail === 'string') r.detail = sp.detail;
+        if (typeof sp.liveError === 'string') r.liveError = sp.liveError;
+        if (Array.isArray(sp.samples)) {
+          r.samples = sp.samples.filter((x) => x && Number.isFinite(x.t) && Number.isFinite(x.r)).slice(-300);
+        }
+      }
     }
   } catch { /* corrupted storage: fall back to defaults */ }
   for (const r of Object.values(d.providers)) {
     if (!RISK[r.mode] || r.mode === 'demo' || (r.mode === 'unofficial-api' && !d.settings.unofficial) || (r.mode === 'live' && !d.settings.live)) r.mode = 'manual';
-    if (!Array.isArray(r.samples)) r.samples = [];
+    if (!d.settings.live) { r.liveError = ''; if (r.detail && r.mode === 'manual') r.detail = ''; }
   }
   return d;
 }
@@ -57,7 +73,7 @@ function load() {
 let state = load();
 let demo = null;      // in-memory demo providers, never persisted
 let demoTask = null;  // current simulated capsule task
-const save = () => localStorage.setItem(KEY, JSON.stringify(state));
+const save = () => { try { localStorage.setItem(KEY, JSON.stringify(state)); } catch { /* ignore storage quota errors */ } };
 const view = (id) => (state.settings.demo && demo ? demo[id] : state.providers[id]);
 
 function addSample(rec, r) {
@@ -91,16 +107,22 @@ function fmtDur(ms) {
   return `${sec}s`;
 }
 const ago = (t) => (Date.now() - t < MIN ? 'just now' : `${fmtDur(Date.now() - t).split(' ')[0]} ago`);
-const toLocalInput = (ms) => new Date(ms - new Date(ms).getTimezoneOffset() * MIN).toISOString().slice(0, 16);
+const toLocalInput = (ms) => {
+  if (!Number.isFinite(ms)) return '';
+  const d = new Date(ms - new Date(ms).getTimezoneOffset() * MIN);
+  return Number.isNaN(d.getTime()) ? '' : d.toISOString().slice(0, 16);
+};
 
 function etaText(v, mode) {
+  if (clamp(v.remaining, 0, 100) <= 0) return { text: 'Quota exhausted', cls: 'warn' };
   const rate = burnRate(v.samples || []);
   if (rate == null) return { text: mode === 'manual' ? 'Burn rate: calibrate again later for an ETA' : 'Burn rate: collecting samples...', cls: '' };
   if (rate < 0.1) return { text: 'Burn ~0%/h · idle', cls: 'ok' };
   const emptyAt = v.samples.at(-1).t + (v.remaining / rate) * HOUR;
   const rs = `Burn ${rate.toFixed(1)}%/h`;
-  if (v.resetAt && emptyAt >= v.resetAt) return { text: `${rs} · lasts until reset`, cls: 'ok' };
-  const left = emptyAt - Date.now();
+  const now = Date.now();
+  if (v.resetAt && v.resetAt > now && emptyAt >= v.resetAt) return { text: `${rs} · lasts until reset`, cls: 'ok' };
+  const left = emptyAt - now;
   return { text: left > 0 ? `${rs} · empty in ~${fmtDur(left)}` : `${rs} · likely exhausted`, cls: 'warn' };
 }
 
@@ -133,6 +155,7 @@ function buildCards() {
           <select name="mode">
             <option value="manual">Manual (you enter values)</option>
             <option value="local-log">Local log (POST /quota from local scripts)</option>
+            <option value="live">Live (agy usage / Codex log)</option>
             <option value="unofficial-api">Unofficial API (opt-in, placeholder)</option>
           </select>
         </label>
@@ -156,8 +179,10 @@ function openForm(id) {
   const c = cards[id], rec = state.providers[id], f = c.form.elements;
   f.remaining.value = Math.round(rec.remaining * 10) / 10;
   f.resetAt.value = rec.resetAt ? toLocalInput(rec.resetAt) : '';
+  f.mode.querySelector('[value="live"]').disabled = !state.settings.live;
   f.mode.querySelector('[value="unofficial-api"]').disabled = !state.settings.unofficial;
   f.mode.value = rec.mode;
+  if (f.mode.value !== rec.mode) f.mode.value = 'manual';
   c.form.classList.toggle('hidden');
 }
 
@@ -167,10 +192,11 @@ function saveForm(id) {
   if (!Number.isFinite(rem)) return;
   rec.remaining = clamp(rem, 0, 100);
   const ts = f.resetAt.value ? new Date(f.resetAt.value).getTime() : NaN;
-  rec.resetAt = Number.isFinite(ts) ? ts : null;
+  rec.resetAt = Number.isFinite(ts) && ts > 0 ? ts : null;
   let mode = f.mode.value;
-  if (!RISK[mode] || mode === 'demo' || (mode === 'unofficial-api' && !state.settings.unofficial)) mode = 'manual';
+  if (!RISK[mode] || mode === 'demo' || (mode === 'unofficial-api' && !state.settings.unofficial) || (mode === 'live' && !state.settings.live)) mode = 'manual';
   rec.mode = mode;
+  if (mode !== 'live') { rec.detail = ''; rec.liveError = ''; }
   addSample(rec, rec.remaining);
   save();
   c.form.classList.add('hidden');
@@ -196,8 +222,12 @@ function update(id) {
   c.eta.textContent = e.text;
   c.eta.className = `meta eta ${e.cls}`;
   const last = v.samples.at(-1);
-  c.sub.textContent = v.detail ? `${v.detail} · ${last ? ago(last.t) : ''}` : last ? `Updated ${ago(last.t)}` : 'Never calibrated';
-  c.sub.title = c.sub.textContent;
+  let sub = v.detail
+    ? (last ? `${v.detail} · ${ago(last.t)}` : v.detail)
+    : last ? `Updated ${ago(last.t)}` : 'Never calibrated';
+  if (!state.settings.demo && v.mode === 'live' && v.liveError) sub += ` · refresh failed`;
+  c.sub.textContent = sub;
+  c.sub.title = v.liveError && !state.settings.demo ? `${sub}\nLast error: ${v.liveError}` : sub;
   c.btn.disabled = state.settings.demo;
   c.btn.title = state.settings.demo ? 'Turn off demo mode to calibrate' : 'Edit remaining % and reset time';
 }
@@ -268,16 +298,20 @@ function syncSettingsUI() {
   $('optUnofficial').checked = state.settings.unofficial;
   $('optCapsule').checked = state.settings.capsule;
   $('optLive').checked = state.settings.live;
+  $('pinBtn').classList.toggle('active', !!state.settings.pinned);
+  $('refreshLive').disabled = !state.settings.live || liveFetching;
+  if (!state.settings.live) $('liveStatus').textContent = '';
 }
 
 function bindUI() {
-  let pinned = false, armed = 0;
+  let armed = 0, armTimer = null;
   $('settingsBtn').onclick = () => $('settings').classList.toggle('hidden');
   $('closeBtn').onclick = () => invoke('hide_main');
   $('pinBtn').onclick = () => {
-    pinned = !pinned;
-    $('pinBtn').classList.toggle('active', pinned);
-    invoke('set_pinned', { pinned });
+    state.settings.pinned = !state.settings.pinned;
+    save();
+    $('pinBtn').classList.toggle('active', state.settings.pinned);
+    invoke('set_pinned', { pinned: state.settings.pinned });
   };
   $('demoToggle').onchange = (e) => setDemo(e.target.checked);
   $('optCapsule').onchange = (e) => {
@@ -286,6 +320,7 @@ function bindUI() {
     if (!e.target.checked) invoke('hide_capsule');
   };
   $('optLive').onchange = (e) => setLive(e.target.checked);
+  $('refreshLive').onclick = () => { if (state.settings.live) fetchLive(); };
   $('optUnofficial').onchange = (e) => {
     state.settings.unofficial = e.target.checked;
     if (!e.target.checked) for (const r of Object.values(state.providers)) if (r.mode === 'unofficial-api') r.mode = 'manual';
@@ -294,10 +329,18 @@ function bindUI() {
   };
   $('resetAll').onclick = (e) => {
     if (Date.now() - armed < 3000) {
+      clearTimeout(armTimer);
+      clearInterval(liveTimer);
+      liveTimer = null;
+      clearTimeout(liveTimeout);
+      liveFetching = false;
       localStorage.removeItem(KEY);
       state = defaults();
       demo = null; demoTask = null;
-      emit('task-clear', { demo: true });
+      emit('task-clear', { demo: false });
+      invoke('set_pinned', { pinned: false });
+      Object.values(cards).forEach((c) => c.form.classList.add('hidden'));
+      $('liveStatus').textContent = '';
       syncSettingsUI();
       updateAll();
       e.target.textContent = 'Reset local data';
@@ -305,10 +348,21 @@ function bindUI() {
     } else {
       armed = Date.now();
       e.target.textContent = 'Click again to confirm';
-      setTimeout(() => { e.target.textContent = 'Reset local data'; }, 3000);
+      clearTimeout(armTimer);
+      armTimer = setTimeout(() => { armed = 0; e.target.textContent = 'Reset local data'; }, 3000);
     }
   };
-  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') invoke('hide_main'); });
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    const openForms = Object.values(cards).filter((c) => !c.form.classList.contains('hidden'));
+    if (openForms.length) {
+      openForms.forEach((c) => c.form.classList.add('hidden'));
+    } else if (!$('settings').classList.contains('hidden')) {
+      $('settings').classList.add('hidden');
+    } else {
+      invoke('hide_main');
+    }
+  });
 
   invoke('hook_status').then((s) => {
     if (!s) return;
@@ -320,10 +374,13 @@ function bindUI() {
 
 // Local scripts can feed providers set to "Local log" via POST /quota.
 listen('quota-update', ({ payload: q }) => {
+  if (!q || !q.provider) return;
   const rec = state.providers[q.provider];
   if (!rec || rec.mode !== 'local-log') return;
   rec.remaining = clamp(q.remaining, 0, 100);
-  if (q.resetAt) rec.resetAt = q.resetAt;
+  if (Number.isFinite(q.resetAt) && q.resetAt > 0) rec.resetAt = q.resetAt;
+  rec.detail = '';
+  rec.liveError = '';
   addSample(rec, rec.remaining);
   save();
   update(q.provider);
@@ -332,19 +389,43 @@ listen('quota-update', ({ payload: q }) => {
 // ---------- Live quota (opt-in) ----------
 // Backend runs official `agy usage` + reads the Codex session log locally,
 // then emits `live-quota`. Off by default; nothing runs until enabled.
-let liveTimer = null;
-function fetchLive() { invoke('fetch_quota'); }
+let liveTimer = null, liveFetching = false, liveTimeout = null;
+function fetchLive() {
+  if (!state.settings.live) return;
+  liveFetching = true;
+  $('refreshLive').disabled = true;
+  $('liveStatus').textContent = 'Refreshing...';
+  clearTimeout(liveTimeout);
+  liveTimeout = setTimeout(() => {
+    liveFetching = false;
+    $('refreshLive').disabled = !state.settings.live;
+  }, 50000);
+  invoke('fetch_quota').then((started) => {
+    if (started === false) {
+      $('liveStatus').textContent = 'Refresh already in progress...';
+    }
+  });
+}
 function setLive(on) {
   state.settings.live = on;
-  if (!on) for (const r of Object.values(state.providers)) if (r.mode === 'live') r.mode = 'manual';
+  if (!on) {
+    for (const r of Object.values(state.providers)) {
+      if (r.mode === 'live') { r.mode = 'manual'; r.detail = ''; }
+      r.liveError = '';
+      if (r.detail && r.detail.startsWith('Live failed:')) r.detail = '';
+    }
+    clearTimeout(liveTimeout);
+    liveFetching = false;
+  }
   save();
   syncSettingsUI();
   clearInterval(liveTimer);
+  liveTimer = null;
   if (on) { fetchLive(); liveTimer = setInterval(fetchLive, 5 * MIN); }
   updateAll();
 }
 listen('live-quota', ({ payload }) => {
-  if (!state.settings.live) return;
+  if (!state.settings.live || !payload) return;
   for (const [id, q] of Object.entries(payload.providers || {})) {
     const rec = state.providers[id];
     if (!rec) continue;
@@ -353,11 +434,23 @@ listen('live-quota', ({ payload }) => {
     rec.resetAt = Number.isFinite(reset) && reset > 0 ? reset : null;
     rec.mode = 'live';
     rec.detail = q.detail || q.source || '';
+    rec.liveError = '';
     addSample(rec, rec.remaining);
   }
-  for (const [id, err] of Object.entries(payload.errors || {})) {
+  const errEntries = Object.entries(payload.errors || {});
+  for (const [id, err] of errEntries) {
     const rec = state.providers[id];
-    if (rec && rec.mode !== 'live') rec.detail = `Live failed: ${err}`;
+    if (!rec) continue;
+    if (rec.mode === 'live') rec.liveError = String(err);
+    else rec.detail = `Live failed: ${err}`;
+  }
+  if (payload.partial !== true) {
+    clearTimeout(liveTimeout);
+    liveFetching = false;
+    $('refreshLive').disabled = !state.settings.live;
+    $('liveStatus').textContent = errEntries.length
+      ? `Partial (${errEntries.length} error${errEntries.length > 1 ? 's' : ''})`
+      : 'Updated just now';
   }
   save();
   updateAll();
@@ -367,6 +460,7 @@ listen('live-quota', ({ payload }) => {
 buildCards();
 syncSettingsUI();
 bindUI();
+invoke('set_pinned', { pinned: !!state.settings.pinned });
 if (state.settings.demo) setDemo(true);
 invoke('launch_flags').then((f) => { if (f && f.live && !state.settings.live) setLive(true); });
 if (state.settings.live) { fetchLive(); liveTimer = setInterval(fetchLive, 5 * MIN); }
