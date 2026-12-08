@@ -4,10 +4,10 @@ How quota data can (and cannot) be obtained per provider, safest first.
 
 | Provider | Safest source | Exact remaining %? | Risk |
 |---|---|---|---|
-| Claude | Read-only local Claude Code session logs (`~/.claude/projects` JSONL) for burn rate; manual calibration for the cap | Only via unofficial private usage endpoint (opt-in, off by default) | Local logs: low. Unofficial endpoint: high — can break anytime, possible ToS / forced-logout risk |
-| Codex | Read-only local Codex CLI session logs (`~/.codex/sessions`); manual calibration | Only via unofficial endpoint reusing local auth | Local logs: low. Unofficial: medium-high — never trigger token refresh/write-back, it can kick the running CLI offline |
-| Gemini | Local CLI stats / manual quota template + local counting | No official remaining-quota API for subscriptions/AI Studio | Manual/local: low. Scraping Google cookies: **red line, never** |
-| Antigravity | Manual calibration + countdown + demo (MVP default); reserved adapter slot for an official status output if one appears | Manual only for now | Manual: low. Probing private ports / reverse-engineering login state: high, not adopted |
+| Claude | Claude/GPT pool via `agy usage` (opt-in Live mode); native Claude Code has no local quota file, only session logs for burn rate | Yes for the Antigravity Claude pool; native subscription only via unofficial private endpoint (not adopted) | agy route: low. Unofficial endpoint: high — can break anytime, possible ToS / forced-logout risk |
+| Codex | **Read-only local Codex CLI session logs** (`~/.codex/sessions`): last `rate_limits` event has primary (5h) + secondary (weekly) used_percent and resets_at (opt-in Live mode) | Yes, as of the last Codex run (marked stale after reset passes) | Local logs: low. Unofficial endpoint: medium-high, not adopted — never trigger token refresh/write-back |
+| Gemini | Via `agy usage` Gemini Models pool (opt-in Live mode); manual otherwise | Yes, through Antigravity | Low via official CLI. Scraping Google cookies: **red line, never** |
+| Antigravity | **Official `agy usage` CLI** (opt-in Live mode): prints Gemini Models + Claude/GPT pools, weekly + 5h remaining % and reset times | Yes | Low: official CLI in your own signed-in session; the app never sees credentials. Probing private ports / reverse-engineering login state: high, not adopted |
 
 Principles:
 

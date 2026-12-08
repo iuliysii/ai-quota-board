@@ -27,13 +27,14 @@ const RISK = {
   demo: { label: 'Demo', cls: 'demo', tip: 'Simulated, accelerated data for preview only.' },
   'local-log': { label: 'Local log', cls: 'info', tip: 'Fed by your local scripts via POST /quota on 127.0.0.1. No credentials involved.' },
   'unofficial-api': { label: 'Unofficial API', cls: 'risk', tip: 'Opt-in placeholder. Unofficial endpoints may violate provider ToS. Not implemented: no requests are made.' },
+  live: { label: 'Live', cls: 'ok', tip: 'Real quota: official `agy usage` CLI (Gemini/Claude pools) + read-only Codex session log. No cookies, no keys.' },
 };
 
 // ---------- State ----------
 const defaults = () => ({
-  settings: { demo: false, unofficial: false, capsule: true },
+  settings: { demo: false, unofficial: false, capsule: true, live: false },
   providers: Object.fromEntries(PROVIDERS.map((p) => [p.id, {
-    remaining: 100, resetAt: Date.now() + p.windowH * HOUR, mode: 'manual', samples: [],
+    remaining: 100, resetAt: Date.now() + p.windowH * HOUR, mode: 'manual', samples: [], detail: '',
   }])),
 });
 
@@ -47,7 +48,7 @@ function load() {
     }
   } catch { /* corrupted storage: fall back to defaults */ }
   for (const r of Object.values(d.providers)) {
-    if (!RISK[r.mode] || r.mode === 'demo' || (r.mode === 'unofficial-api' && !d.settings.unofficial)) r.mode = 'manual';
+    if (!RISK[r.mode] || r.mode === 'demo' || (r.mode === 'unofficial-api' && !d.settings.unofficial) || (r.mode === 'live' && !d.settings.live)) r.mode = 'manual';
     if (!Array.isArray(r.samples)) r.samples = [];
   }
   return d;
@@ -195,7 +196,8 @@ function update(id) {
   c.eta.textContent = e.text;
   c.eta.className = `meta eta ${e.cls}`;
   const last = v.samples.at(-1);
-  c.sub.textContent = last ? `Updated ${ago(last.t)}` : 'Never calibrated';
+  c.sub.textContent = v.detail ? `${v.detail} · ${last ? ago(last.t) : ''}` : last ? `Updated ${ago(last.t)}` : 'Never calibrated';
+  c.sub.title = c.sub.textContent;
   c.btn.disabled = state.settings.demo;
   c.btn.title = state.settings.demo ? 'Turn off demo mode to calibrate' : 'Edit remaining % and reset time';
 }
@@ -265,6 +267,7 @@ function syncSettingsUI() {
   $('demoToggle').checked = state.settings.demo;
   $('optUnofficial').checked = state.settings.unofficial;
   $('optCapsule').checked = state.settings.capsule;
+  $('optLive').checked = state.settings.live;
 }
 
 function bindUI() {
@@ -282,6 +285,7 @@ function bindUI() {
     save();
     if (!e.target.checked) invoke('hide_capsule');
   };
+  $('optLive').onchange = (e) => setLive(e.target.checked);
   $('optUnofficial').onchange = (e) => {
     state.settings.unofficial = e.target.checked;
     if (!e.target.checked) for (const r of Object.values(state.providers)) if (r.mode === 'unofficial-api') r.mode = 'manual';
@@ -325,11 +329,47 @@ listen('quota-update', ({ payload: q }) => {
   update(q.provider);
 });
 
+// ---------- Live quota (opt-in) ----------
+// Backend runs official `agy usage` + reads the Codex session log locally,
+// then emits `live-quota`. Off by default; nothing runs until enabled.
+let liveTimer = null;
+function fetchLive() { invoke('fetch_quota'); }
+function setLive(on) {
+  state.settings.live = on;
+  if (!on) for (const r of Object.values(state.providers)) if (r.mode === 'live') r.mode = 'manual';
+  save();
+  syncSettingsUI();
+  clearInterval(liveTimer);
+  if (on) { fetchLive(); liveTimer = setInterval(fetchLive, 5 * MIN); }
+  updateAll();
+}
+listen('live-quota', ({ payload }) => {
+  if (!state.settings.live) return;
+  for (const [id, q] of Object.entries(payload.providers || {})) {
+    const rec = state.providers[id];
+    if (!rec) continue;
+    rec.remaining = clamp(q.remaining, 0, 100);
+    const reset = q.resetAtMs || (q.resetAt ? Date.parse(q.resetAt) : NaN);
+    rec.resetAt = Number.isFinite(reset) && reset > 0 ? reset : null;
+    rec.mode = 'live';
+    rec.detail = q.detail || q.source || '';
+    addSample(rec, rec.remaining);
+  }
+  for (const [id, err] of Object.entries(payload.errors || {})) {
+    const rec = state.providers[id];
+    if (rec && rec.mode !== 'live') rec.detail = `Live failed: ${err}`;
+  }
+  save();
+  updateAll();
+});
+
 // ---------- Boot ----------
 buildCards();
 syncSettingsUI();
 bindUI();
 if (state.settings.demo) setDemo(true);
+invoke('launch_flags').then((f) => { if (f && f.live && !state.settings.live) setLive(true); });
+if (state.settings.live) { fetchLive(); liveTimer = setInterval(fetchLive, 5 * MIN); }
 updateAll();
 
 let tickN = 0;

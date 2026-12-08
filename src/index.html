@@ -19,6 +19,8 @@
 
   <section id="settings" class="settings hidden">
     <label><input type="checkbox" id="optCapsule" /> Show task capsule on hook events</label>
+    <label><input type="checkbox" id="optLive" /> Live quota (opt-in): run official <code>agy usage</code> + read Codex session log</label>
+    <p class="muted small">Live mode runs the Antigravity CLI locally every 5 min (it talks to Google in your signed-in session) and reads ~/.codex session logs. The app itself makes no network requests and never reads cookies or keys.</p>
     <label><input type="checkbox" id="optUnofficial" /> Allow "Unofficial API" source mode (opt-in, ToS risk)</label>
     <p class="muted small">Unofficial API mode is a placeholder in this MVP. No network requests are made.</p>
     <p class="muted">Hook server: <code id="hookAddr">127.0.0.1:47831</code> <span id="hookState" class="dot" title="Checking"></span></p>
