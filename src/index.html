@@ -28,13 +28,14 @@
     <label><input type="checkbox" id="optUnofficial" /> Allow "Unofficial API" source mode (opt-in, ToS risk)</label>
     <p class="muted small">Unofficial API mode is a placeholder in this MVP. No network requests are made.</p>
     <p class="muted">Hook server: <code id="hookAddr">127.0.0.1:47831</code> <span id="hookState" class="dot" title="Checking"></span></p>
-    <p class="muted small">POST /task {source,title,status,progress} · POST /quota {provider,remaining,resetAt}</p>
+    <p class="muted small">POST /task {source,title,status,progress} · POST /quota {provider,remaining,resetAt}<br>
+    Requests need header <code>X-QB-Token</code> with the token from <code id="hookToken">the hook-token file</code> (see docs/HOOKS_SETUP.md).</p>
     <button id="resetAll" class="btn ghost small" type="button">Reset local data</button>
   </section>
 
   <main id="cards" class="cards"></main>
 
-  <footer class="foot">No cookies · No keys/tokens · Zero telemetry · Data stays on this device</footer>
+  <footer class="foot">No cookies · No provider keys · Zero telemetry · Data stays on this device</footer>
   <script src="app.js"></script>
 </body>
 </html>

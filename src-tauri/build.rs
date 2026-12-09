@@ -2,7 +2,23 @@ use std::{fs, path::Path};
 
 fn main() {
     ensure_icon();
-    tauri_build::build();
+    // Register app commands with the ACL so capabilities in tauri.conf.json can
+    // grant them per window (capsule gets a minimal subset). This generates
+    // allow-<command> permissions; keep this list in sync with generate_handler!.
+    tauri_build::try_build(
+        tauri_build::Attributes::new().app_manifest(tauri_build::AppManifest::new().commands(&[
+            "hook_status",
+            "show_capsule",
+            "hide_capsule",
+            "show_main",
+            "hide_main",
+            "set_pinned",
+            "fetch_quota",
+            "cancel_fetch",
+            "launch_flags",
+        ])),
+    )
+    .expect("failed to run tauri-build");
 }
 
 /// Generates a simple 32x32 ring icon (BMP-based ICO) if none exists,

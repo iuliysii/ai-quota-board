@@ -1,6 +1,6 @@
 [package]
 name = "ai-quota-board"
-version = "0.1.1"
+version = "0.1.2"
 description = "Windows tray board for AI quota tracking. Local-only, zero telemetry."
 license = "MIT"
 edition = "2021"
@@ -12,6 +12,7 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = ["tray-icon"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+getrandom = "0.3"
 
 [profile.release]
 codegen-units = 1

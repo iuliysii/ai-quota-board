@@ -1,6 +1,6 @@
 'use strict';
 // AI Quota Board: popover logic.
-// Privacy: no cookies, no keys/tokens, no outbound network calls, zero telemetry.
+// Privacy: no cookies, no provider keys/tokens, no outbound network calls, zero telemetry.
 // All state lives in localStorage on this device.
 
 const T = window.__TAURI__;
@@ -34,7 +34,7 @@ const RISK = {
 const defaults = () => ({
   settings: { demo: false, unofficial: false, capsule: true, live: false, pinned: false },
   providers: Object.fromEntries(PROVIDERS.map((p) => [p.id, {
-    remaining: 100, resetAt: Date.now() + p.windowH * HOUR, mode: 'manual', samples: [], detail: '', liveError: '',
+    remaining: 100, resetAt: Date.now() + p.windowH * HOUR, mode: 'manual', prevMode: 'manual', samples: [], detail: '', liveError: '',
   }])),
 });
 
@@ -55,8 +55,9 @@ function load() {
         if (Number.isFinite(sp.remaining)) r.remaining = clamp(sp.remaining, 0, 100);
         r.resetAt = Number.isFinite(sp.resetAt) && sp.resetAt > 0 ? sp.resetAt : null;
         if (typeof sp.mode === 'string') r.mode = sp.mode;
+        if (typeof sp.prevMode === 'string' && RISK[sp.prevMode] && sp.prevMode !== 'live' && sp.prevMode !== 'demo') r.prevMode = sp.prevMode;
         if (typeof sp.detail === 'string') r.detail = sp.detail;
-        if (typeof sp.liveError === 'string') r.liveError = sp.liveError;
+        r.liveError = ''; // transient, not persisted
         if (Array.isArray(sp.samples)) {
           r.samples = sp.samples.filter((x) => x && Number.isFinite(x.t) && Number.isFinite(x.r)).slice(-300);
         }
@@ -73,13 +74,26 @@ function load() {
 let state = load();
 let demo = null;      // in-memory demo providers, never persisted
 let demoTask = null;  // current simulated capsule task
-const save = () => { try { localStorage.setItem(KEY, JSON.stringify(state)); } catch { /* ignore storage quota errors */ } };
+let livePersisted = !!state.settings.live; // settings.live may be session-only via --live
+const save = () => {
+  try {
+    const disk = {
+      settings: { ...state.settings, live: livePersisted },
+      providers: Object.fromEntries(Object.entries(state.providers).map(([id, r]) => [id, { ...r, liveError: '' }])),
+    };
+    localStorage.setItem(KEY, JSON.stringify(disk));
+  } catch { /* ignore storage quota errors */ }
+};
 const view = (id) => (state.settings.demo && demo ? demo[id] : state.providers[id]);
 
 function addSample(rec, r) {
   const now = Date.now();
   const last = rec.samples.at(-1);
   if (last && r > last.r + 1) rec.samples = []; // quota went up (reset/recalibration): old trend is invalid
+  // A different reset time means a different quota window (e.g. binding window
+  // switched 5h<->weekly): the step between windows is not burn rate.
+  if (last && rec.resetAt && rec.sampleResetAt && Math.abs(rec.resetAt - rec.sampleResetAt) > 120e3) rec.samples = [];
+  rec.sampleResetAt = rec.resetAt || null;
   rec.samples.push({ t: now, r });
   rec.samples = rec.samples.filter((s) => now - s.t <= 6 * HOUR).slice(-300);
 }
@@ -196,7 +210,7 @@ function saveForm(id) {
   let mode = f.mode.value;
   if (!RISK[mode] || mode === 'demo' || (mode === 'unofficial-api' && !state.settings.unofficial) || (mode === 'live' && !state.settings.live)) mode = 'manual';
   rec.mode = mode;
-  if (mode !== 'live') { rec.detail = ''; rec.liveError = ''; }
+  if (mode !== 'live') { rec.prevMode = mode; rec.detail = ''; rec.liveError = ''; }
   addSample(rec, rec.remaining);
   save();
   c.form.classList.add('hidden');
@@ -334,6 +348,9 @@ function bindUI() {
       liveTimer = null;
       clearTimeout(liveTimeout);
       liveFetching = false;
+      liveGen = 0;
+      livePersisted = false;
+      invoke('cancel_fetch');
       localStorage.removeItem(KEY);
       state = defaults();
       demo = null; demoTask = null;
@@ -368,15 +385,19 @@ function bindUI() {
     if (!s) return;
     $('hookAddr').textContent = s.address;
     $('hookState').className = `dot ${s.listening ? 'on' : 'off'}`;
-    $('hookState').title = s.listening ? 'Listening' : 'Port unavailable (in use?)';
+    $('hookState').title = s.listening ? 'Listening (token auth required)' : 'Port unavailable (in use?)';
+    if (s.tokenFile) $('hookToken').textContent = s.tokenFile;
   });
 }
 
-// Local scripts can feed providers set to "Local log" via POST /quota.
+// Local scripts feed providers via POST /quota. An authenticated push is an
+// explicit signal, so the card switches to "Local log" rather than the update
+// being silently dropped in the default manual mode.
 listen('quota-update', ({ payload: q }) => {
   if (!q || !q.provider) return;
   const rec = state.providers[q.provider];
-  if (!rec || rec.mode !== 'local-log') return;
+  if (!rec) return;
+  if (rec.mode !== 'local-log') { if (rec.mode !== 'live') rec.prevMode = rec.mode; rec.mode = 'local-log'; }
   rec.remaining = clamp(q.remaining, 0, 100);
   if (Number.isFinite(q.resetAt) && q.resetAt > 0) rec.resetAt = q.resetAt;
   rec.detail = '';
@@ -389,7 +410,7 @@ listen('quota-update', ({ payload: q }) => {
 // ---------- Live quota (opt-in) ----------
 // Backend runs official `agy usage` + reads the Codex session log locally,
 // then emits `live-quota`. Off by default; nothing runs until enabled.
-let liveTimer = null, liveFetching = false, liveTimeout = null;
+let liveTimer = null, liveFetching = false, liveTimeout = null, liveGen = 0;
 function fetchLive() {
   if (!state.settings.live) return;
   liveFetching = true;
@@ -400,17 +421,28 @@ function fetchLive() {
     liveFetching = false;
     $('refreshLive').disabled = !state.settings.live;
   }, 50000);
-  invoke('fetch_quota').then((started) => {
-    if (started === false) {
+  invoke('fetch_quota').then((gen) => {
+    if (!gen) {
       $('liveStatus').textContent = 'Refresh already in progress...';
+    } else {
+      liveGen = gen;
     }
   });
 }
-function setLive(on) {
+function setLive(on, opts = {}) {
   state.settings.live = on;
-  if (!on) {
+  if (opts.persist !== false) livePersisted = on;
+  if (on) {
+    // Remember each card's own data source so turning Live off restores it
+    // instead of flattening every card to manual.
     for (const r of Object.values(state.providers)) {
-      if (r.mode === 'live') { r.mode = 'manual'; r.detail = ''; }
+      if (r.mode !== 'live') { r.prevMode = r.mode; r.mode = 'live'; }
+    }
+  } else {
+    liveGen = 0; // ignore any in-flight result
+    invoke('cancel_fetch'); // actually stop the agy subprocess, not just the UI
+    for (const r of Object.values(state.providers)) {
+      if (r.mode === 'live') { r.mode = r.prevMode && r.prevMode !== 'live' ? r.prevMode : 'manual'; r.detail = ''; }
       r.liveError = '';
       if (r.detail && r.detail.startsWith('Live failed:')) r.detail = '';
     }
@@ -426,13 +458,13 @@ function setLive(on) {
 }
 listen('live-quota', ({ payload }) => {
   if (!state.settings.live || !payload) return;
+  if (payload.gen && liveGen && payload.gen !== liveGen) return; // stale fetch
   for (const [id, q] of Object.entries(payload.providers || {})) {
     const rec = state.providers[id];
-    if (!rec) continue;
+    if (!rec || rec.mode !== 'live') continue; // respect per-card data source
     rec.remaining = clamp(q.remaining, 0, 100);
     const reset = q.resetAtMs || (q.resetAt ? Date.parse(q.resetAt) : NaN);
     rec.resetAt = Number.isFinite(reset) && reset > 0 ? reset : null;
-    rec.mode = 'live';
     rec.detail = q.detail || q.source || '';
     rec.liveError = '';
     addSample(rec, rec.remaining);
@@ -440,9 +472,8 @@ listen('live-quota', ({ payload }) => {
   const errEntries = Object.entries(payload.errors || {});
   for (const [id, err] of errEntries) {
     const rec = state.providers[id];
-    if (!rec) continue;
-    if (rec.mode === 'live') rec.liveError = String(err);
-    else rec.detail = `Live failed: ${err}`;
+    if (!rec || rec.mode !== 'live') continue;
+    rec.liveError = String(err);
   }
   if (payload.partial !== true) {
     clearTimeout(liveTimeout);
@@ -462,7 +493,7 @@ syncSettingsUI();
 bindUI();
 invoke('set_pinned', { pinned: !!state.settings.pinned });
 if (state.settings.demo) setDemo(true);
-invoke('launch_flags').then((f) => { if (f && f.live && !state.settings.live) setLive(true); });
+invoke('launch_flags').then((f) => { if (f && f.live && !state.settings.live) setLive(true, { persist: false }); });
 if (state.settings.live) { fetchLive(); liveTimer = setInterval(fetchLive, 5 * MIN); }
 updateAll();
 

@@ -8,20 +8,20 @@ macOS has menu-bar quota tools; Windows was missing one. This fills the gap.
 
 ## Download
 
-Grab the NSIS installer or portable exe from [Releases](../../releases) (built by GitHub Actions on `windows-latest` from version tags).
+Grab the NSIS installer or portable exe from [Releases](../../releases) (built by GitHub Actions on `windows-latest` from version tags). Each release includes `SHA256SUMS.txt` and a build-provenance attestation; binaries are not code-signed yet, so Windows SmartScreen may warn on first run — verify the checksum against `SHA256SUMS.txt`.
 
 ## Features
 
 - **Tray popover board**: one card per provider (Gemini / Antigravity / Claude / Codex) with an SVG quota ring, remaining percent, reset countdown, and an ETA estimate from your recent burn rate ("empty in ~3h" vs "lasts until reset").
-- **Floating task capsule**: an always-on-top pill showing agent task state — running, completed, or **waiting for approval (pulsing orange)** — so you notice when an agent is blocked on you.
-- **Local hook server**: `POST http://127.0.0.1:47831/task` with `{"source":"claude","title":"...","status":"waiting_approval","progress":60}` drives the capsule from Claude Code hooks, Codex notify, or any script. Loopback only; browser-originated requests are rejected.
+- **Floating task capsule**: an always-on-top pill showing agent task state — running, completed, or **waiting for approval (pulsing orange)** — so you notice when an agent is blocked on you. Stale tasks expire on their own (completed 6s, running 30min, waiting 2h) and the table is capped at 32 sources.
+- **Local hook server**: `POST http://127.0.0.1:47831/task` with `{"source":"claude","title":"...","status":"waiting_approval","progress":60}` drives the capsule from Claude Code hooks, Codex notify, or any script. Loopback only; browser-originated requests are rejected, and every POST needs the per-launch token from `%LOCALAPPDATA%\AIQuotaBoard\hook-token.txt` in the `X-QB-Token` header (or set `QB_HOOK_TOKEN`). See [docs/HOOKS_SETUP.md](docs/HOOKS_SETUP.md).
 - **Demo mode**: simulated data out of the box, so you can see the UI before calibrating anything.
-- **Live quota (opt-in, off by default)**: enable in Settings to show real numbers — Gemini + Claude/GPT pools from the official `agy usage` CLI, Codex from its local session log `rate_limits`. Refreshes every 5 minutes. The app itself makes no network requests; `agy` talks to Google in your own signed-in session. Launch with `--live` to enable on start.
+- **Live quota (opt-in, off by default)**: enable in Settings to show real numbers — Gemini + Claude/GPT pools from the official `agy usage` CLI, Codex from its local session log `rate_limits`. Refreshes every 5 minutes. The app itself makes no network requests; `agy` talks to Google in your own signed-in session. Launch with `--live` to enable for that session only (it is not persisted; the Settings toggle is). Turning Live off restores each card's previous data source and cancels any in-flight `agy` run. If `agy` is installed somewhere unusual, point `QB_AGY` at its full path; known absolute install paths are tried before the bare `agy` name on PATH.
 - **Manual calibration**: enter remaining percent + reset time per provider; stored locally, burn-rate ETA improves as samples accumulate.
 
 ## Privacy & risk model (read this)
 
-- **Zero telemetry, no account, no key/token collection, no cookie extraction.** Data stays on your device.
+- **Zero telemetry, no account, no provider key/token collection, no cookie extraction.** Data stays on your device.
 - Live quota is **opt-in and off by default**. When enabled, the only outbound traffic is the official Antigravity CLI (`agy usage`) running locally in your signed-in session; Codex numbers come from read-only local session logs. No unofficial private endpoints are used — they can break anytime and may violate provider ToS.
 - We will never add browser-cookie extraction: it is a security red line and gets open-source binaries flagged as infostealers by antivirus software.
 - See [docs/PROVIDERS_AND_RISKS.md](docs/PROVIDERS_AND_RISKS.md) for per-provider data-source feasibility and risk levels.
@@ -31,9 +31,9 @@ Grab the NSIS installer or portable exe from [Releases](../../releases) (built b
 Prerequisites: [Rust](https://rustup.rs), Node.js, Microsoft Edge WebView2 (preinstalled on Windows 11 and current Windows 10).
 
 ```powershell
-pip install pillow
+pip install pillow==13.0.0
 python scripts/make_icon.py
-npm install
+npm ci
 npm run tauri build
 ```
 

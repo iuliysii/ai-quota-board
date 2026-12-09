@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-fetch-quota"
+description = "Enables the fetch_quota command without any pre-configured scope."
+commands.allow = ["fetch_quota"]
+
+[[permission]]
+identifier = "deny-fetch-quota"
+description = "Denies the fetch_quota command without any pre-configured scope."
+commands.deny = ["fetch_quota"]

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-launch-flags"
+description = "Enables the launch_flags command without any pre-configured scope."
+commands.allow = ["launch_flags"]
+
+[[permission]]
+identifier = "deny-launch-flags"
+description = "Denies the launch_flags command without any pre-configured scope."
+commands.deny = ["launch_flags"]

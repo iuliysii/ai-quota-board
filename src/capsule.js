@@ -9,6 +9,10 @@ const $ = (id) => document.getElementById(id);
 const PRIORITY = { waiting_approval: 3, running: 2, completed: 1 };
 const LABEL = { waiting_approval: 'Waiting for approval', running: 'Running', completed: 'Completed' };
 const COMPLETED_TTL = 6000;
+const RUNNING_TTL = 30 * 60 * 1000; // a running task with no update for 30 min is presumed dead
+const WAITING_TTL = 2 * 60 * 60 * 1000; // waiting_approval is kept longest, but not forever
+const MAX_TASKS = 32; // bound the table: hook sources are arbitrary strings
+const TTL = { completed: COMPLETED_TTL, running: RUNNING_TTL, waiting_approval: WAITING_TTL };
 const tasks = new Map(); // source -> task
 let hideTimer = null;
 
@@ -23,10 +27,25 @@ function upsert(t) {
   const now = Date.now();
   const source = String(t.source || 'hook').slice(0, 32);
   const prev = tasks.get(source);
+  if (!prev && tasks.size >= MAX_TASKS && !evictOne(t.status)) return; // table full of higher-priority tasks
   const since = prev && prev.status === t.status && prev.title === t.title ? prev.since : now;
   tasks.set(source, { ...t, source, title: String(t.title || 'Untitled task').slice(0, 120), since, updatedAt: now });
   if (capsuleEnabled()) invoke('show_capsule');
   render();
+}
+
+// Make room for a new source: evict the oldest completed, then running, then
+// waiting task. A non-waiting newcomer never evicts a waiting_approval task.
+function evictOne(incomingStatus) {
+  for (const status of ['completed', 'running', 'waiting_approval']) {
+    if (status === 'waiting_approval' && incomingStatus !== 'waiting_approval') return false;
+    let oldest = null;
+    for (const [k, t] of tasks) {
+      if (t.status === status && (!oldest || t.updatedAt < oldest[1].updatedAt)) oldest = [k, t];
+    }
+    if (oldest) { tasks.delete(oldest[0]); return true; }
+  }
+  return false;
 }
 
 // Show the most urgent task: waiting_approval > running > completed, newest first.
@@ -68,12 +87,12 @@ function hideIfEmptySoon() {
   }, 1500);
 }
 
-// Expire completed tasks.
+// Expire stale tasks of every status so a crashed agent cannot pin the capsule forever.
 setInterval(() => {
   const now = Date.now();
   let changed = false;
   for (const [k, t] of tasks) {
-    if (t.status === 'completed' && now - (t.updatedAt ?? t.since) > COMPLETED_TTL) { tasks.delete(k); changed = true; }
+    if (now - (t.updatedAt ?? t.since) > (TTL[t.status] ?? RUNNING_TTL)) { tasks.delete(k); changed = true; }
   }
   if (changed) { render(); if (!tasks.size) hideIfEmptySoon(); }
 }, 1000);

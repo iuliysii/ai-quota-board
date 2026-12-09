@@ -5,3 +5,4 @@ src-tauri/gen/
 .DS_Store
 src-tauri/icons/icon.ico
 dist/
+src-tauri/icons/icon.png

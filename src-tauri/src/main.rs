@@ -1,11 +1,13 @@
 // AI Quota Board: minimal Tauri v2 backend.
 // - Tray icon + popover window + floating task capsule
-// - Local hook server on 127.0.0.1:47831 (loopback only, browser requests rejected)
-// - No cookie extraction, no key/token collection, no outbound network, zero telemetry
+// - Local hook server on 127.0.0.1:47831 (loopback only, browser requests rejected,
+//   POSTs require the per-launch token from the hook-token file, see docs/HOOKS_SETUP.md)
+// - No cookie extraction, no provider key/token collection, no outbound network, zero telemetry
 //
 // Example (PowerShell):
+//   $t = Get-Content "$env:LOCALAPPDATA\AIQuotaBoard\hook-token.txt"
 //   Invoke-RestMethod -Method Post -Uri http://127.0.0.1:47831/task -ContentType 'application/json' `
-//     -Body '{"source":"claude","title":"Refactor auth","status":"waiting_approval","progress":60}'
+//     -Headers @{'X-QB-Token'=$t} -Body '{"source":"claude","title":"Refactor auth","status":"waiting_approval","progress":60}'
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use serde::{Deserialize, Serialize};
@@ -23,8 +25,9 @@ const APP_TAG: &str = "ai-quota-board";
 const HOOK_PORT: u16 = 47831;
 const MAX_HEAD: usize = 8 * 1024;
 const MAX_BODY: usize = 16 * 1024;
-const MAX_CONNS: usize = 16;
-const CONN_DEADLINE: Duration = Duration::from_secs(10);
+const MAX_CONNS: usize = 8;
+const CONN_DEADLINE: Duration = Duration::from_secs(5);
+const RATE_LIMIT_PER_MIN: usize = 600;
 const AGY_TIMEOUT: Duration = Duration::from_secs(45);
 const PROVIDERS: [&str; 4] = ["gemini", "antigravity", "claude", "codex"];
 const STATUSES: [&str; 3] = ["running", "completed", "waiting_approval"];
@@ -35,6 +38,158 @@ static FETCHING: AtomicBool = AtomicBool::new(false);
 static ACTIVE_CONNS: AtomicUsize = AtomicUsize::new(0);
 static LAST_HIDE: AtomicU64 = AtomicU64::new(0);
 static SUPPRESS_BLUR_UNTIL: AtomicU64 = AtomicU64::new(0);
+static CANCEL_FETCH: AtomicBool = AtomicBool::new(false);
+static FETCH_GEN: AtomicU64 = AtomicU64::new(0);
+static AGY_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static RATE_WINDOW_START: AtomicU64 = AtomicU64::new(0);
+static RATE_COUNT: AtomicUsize = AtomicUsize::new(0);
+static HOOK_TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static HOOK_TOKEN_FILE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+
+// ---------- Hook token auth ----------
+// A random per-launch token gates every POST. It is written to a file under the
+// user's own profile (LOCALAPPDATA on Windows, which is ACL'd to the user), or
+// taken from QB_HOOK_TOKEN if set (then no file is written). This stops other
+// users / sandboxed processes / accidental local clients from forging tasks or
+// quota; a malicious process already running as the same user can read the
+// file, which is the same trust boundary as Jupyter-style token files.
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn random_hex(n: usize) -> Option<String> {
+    let mut buf = vec![0u8; n];
+    getrandom::fill(&mut buf).ok()?;
+    Some(hex_encode(&buf))
+}
+
+/// SHA-256 (FIPS 180-4), hand-rolled to avoid a crypto dependency for the
+/// single-instance challenge proof. Verified against test vectors below.
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([chunk[4 * i], chunk[4 * i + 1], chunk[4 * i + 2], chunk[4 * i + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) = (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ (!e & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g; g = f; f = e; e = d.wrapping_add(t1); d = c; c = b; b = a; a = t1.wrapping_add(t2);
+        }
+        for (hi, v) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *hi = hi.wrapping_add(v);
+        }
+    }
+    hex_encode(&h.iter().flat_map(|x| x.to_be_bytes()).collect::<Vec<u8>>())
+}
+
+fn token_eq(a: &str, b: &str) -> bool {
+    // Constant-time over the longer length; length itself is not secret.
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let mut diff = (a.len() ^ b.len()) as u8;
+    for i in 0..a.len().max(b.len()) {
+        diff |= a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0);
+    }
+    diff == 0 && !a.is_empty()
+}
+
+fn hook_token_file_path() -> Option<PathBuf> {
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        if !local.trim().is_empty() {
+            return Some(Path::new(local.trim()).join("AIQuotaBoard").join("hook-token.txt"));
+        }
+    }
+    let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).ok()?;
+    Some(Path::new(&home).join(".ai-quota-board").join("hook-token.txt"))
+}
+
+fn env_hook_token() -> Option<String> {
+    std::env::var("QB_HOOK_TOKEN").ok().map(|v| v.trim().to_string()).filter(|v| v.len() >= 16)
+}
+
+fn read_token_file() -> Option<String> {
+    let path = hook_token_file_path()?;
+    let t = std::fs::read_to_string(path).ok()?;
+    let t = t.trim().to_string();
+    (t.len() >= 16).then_some(t)
+}
+
+/// Called only after this instance successfully bound the hook port, so a
+/// second instance never clobbers the running instance's token file.
+fn init_hook_token() {
+    if let Some(t) = env_hook_token() {
+        let _ = HOOK_TOKEN.set(t);
+        // Env-managed token: remove any stale file so hooks don't read a dead token.
+        if let Some(path) = hook_token_file_path() {
+            let _ = std::fs::remove_file(path);
+        }
+        let _ = HOOK_TOKEN_FILE.set(None);
+        return;
+    }
+    let token = random_hex(32).unwrap_or_else(|| {
+        // OS RNG failure is near-impossible; fall back to a hashed pid/time mix
+        // rather than running unauthenticated.
+        sha256_hex(format!("{}-{}-{:p}", std::process::id(), now_ms(), &HOOK_TOKEN).as_bytes())
+    });
+    let file = hook_token_file_path().and_then(|path| {
+        std::fs::create_dir_all(path.parent()?).ok()?;
+        // Write via temp + rename so a hook never reads a half-written token.
+        let tmp = path.with_extension("txt.tmp");
+        std::fs::write(&tmp, &token).ok()?;
+        std::fs::rename(&tmp, &path).ok()?;
+        Some(path)
+    });
+    let _ = HOOK_TOKEN.set(token);
+    let _ = HOOK_TOKEN_FILE.set(file);
+}
+
+fn cleanup_hook_token() {
+    if let (Some(Some(path)), Some(token)) = (HOOK_TOKEN_FILE.get(), HOOK_TOKEN.get()) {
+        if std::fs::read_to_string(path).map(|t| token_eq(t.trim(), token)).unwrap_or(false) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Fixed-window rate limit for hook POSTs (loopback only, so one bucket).
+fn rate_limit_ok() -> bool {
+    let now = now_ms();
+    let start = RATE_WINDOW_START.load(Ordering::Relaxed);
+    if now.saturating_sub(start) >= 60_000 {
+        if RATE_WINDOW_START.compare_exchange(start, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            RATE_COUNT.store(0, Ordering::Relaxed);
+        }
+    }
+    RATE_COUNT.fetch_add(1, Ordering::Relaxed) < RATE_LIMIT_PER_MIN
+}
 
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
@@ -139,8 +294,10 @@ fn normalize_reset(v: &serde_json::Value) -> Option<u64> {
         serde_json::Value::String(s) => parse_rfc3339_ms(s)? as f64,
         _ => return None,
     };
-    // Reject epoch-zero placeholders and absurd far-future values.
-    (ms > 31_536_000_000.0 && ms < 32_503_680_000_000.0).then_some(ms as u64)
+    // Reject epoch-zero placeholders and absurd far-future values (a quota
+    // reset more than ~400 days out is a parse error, not a real window).
+    let max_ms = now_ms() as f64 + 400.0 * 86_400_000.0;
+    (ms > 31_536_000_000.0 && ms < max_ms).then_some(ms as u64)
 }
 
 // ---------- Hook payloads ----------
@@ -206,12 +363,14 @@ fn respond(s: &mut TcpStream, code: u16, body: &str) -> std::io::Result<()> {
     let reason = match code {
         200 => "OK",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         408 => "Request Timeout",
         411 => "Length Required",
         413 => "Payload Too Large",
+        429 => "Too Many Requests",
         _ => "Error",
     };
     write!(
@@ -222,14 +381,35 @@ fn respond(s: &mut TcpStream, code: u16, body: &str) -> std::io::Result<()> {
     s.flush()
 }
 
-fn route(method: &str, path: &str, body: &[u8], app: &AppHandle) -> (u16, String) {
+fn route(method: &str, path: &str, query: &str, token: Option<&str>, body: &[u8], app: &AppHandle) -> (u16, String) {
     let bad = |m: &str| (400, format!(r#"{{"error":"{m}"}}"#));
     let ok = || (200, r#"{"ok":true}"#.to_string());
+    // Every POST requires the per-launch hook token. GET /health stays open so
+    // clients can probe, but reveals nothing beyond app/version and an optional
+    // challenge proof (SHA-256 of token+nonce) for single-instance verification.
+    if method == "POST" {
+        let expected = HOOK_TOKEN.get().map(String::as_str).unwrap_or("");
+        if !token.is_some_and(|t| token_eq(t, expected)) {
+            return (401, r#"{"error":"missing or invalid X-QB-Token header (see docs/HOOKS_SETUP.md)"}"#.into());
+        }
+        if !rate_limit_ok() {
+            return (429, r#"{"error":"rate limit exceeded"}"#.into());
+        }
+    }
     match (method, path) {
-        ("GET", "/health") => (
-            200,
-            format!(r#"{{"ok":true,"app":"{APP_TAG}","version":"{}"}}"#, env!("CARGO_PKG_VERSION")),
-        ),
+        ("GET", "/health") => {
+            let nonce = query.split('&').find_map(|kv| kv.strip_prefix("nonce=")).unwrap_or("");
+            let proof = if (16..=64).contains(&nonce.len()) && nonce.bytes().all(|c| c.is_ascii_alphanumeric()) {
+                let token = HOOK_TOKEN.get().map(String::as_str).unwrap_or("");
+                format!(r#","proof":"{}""#, sha256_hex(format!("{token}:{nonce}").as_bytes()))
+            } else {
+                String::new()
+            };
+            (
+                200,
+                format!(r#"{{"ok":true,"app":"{APP_TAG}","version":"{}"{proof}}}"#, env!("CARGO_PKG_VERSION")),
+            )
+        }
         ("POST", "/task") => {
             let Ok(t) = serde_json::from_slice::<TaskIn>(body) else {
                 return bad("invalid JSON, expected {source,title,status,progress}");
@@ -279,6 +459,8 @@ fn is_browser_header(name_lower: &str) -> bool {
 struct ParsedHeaders<'a> {
     method: &'a str,
     path: &'a str,
+    query: &'a str,
+    token: Option<&'a str>,
     len: usize,
     browser: bool,
     host_ok: bool,
@@ -295,6 +477,8 @@ fn parse_http_headers(head: &str) -> ParsedHeaders<'_> {
         return ParsedHeaders {
             method: "",
             path: "",
+            query: "",
+            token: None,
             len: 0,
             browser: false,
             host_ok: true,
@@ -307,6 +491,8 @@ fn parse_http_headers(head: &str) -> ParsedHeaders<'_> {
         return ParsedHeaders {
             method: "",
             path: "",
+            query: "",
+            token: None,
             len: 0,
             browser: false,
             host_ok: true,
@@ -315,8 +501,12 @@ fn parse_http_headers(head: &str) -> ParsedHeaders<'_> {
             chunked: false,
         };
     }
-    let path = raw_path.split(['?', '#']).next().unwrap_or_default();
+    let (path, query) = match raw_path.split_once('?') {
+        Some((p, q)) => (p, q.split('#').next().unwrap_or_default()),
+        None => (raw_path.split('#').next().unwrap_or_default(), ""),
+    };
     let (mut len, mut has_len, mut browser, mut host_ok, mut host_count, mut chunked) = (0usize, false, false, true, 0usize, false);
+    let mut token: Option<&str> = None;
     let mut bad_request = None;
 
     for line in lines {
@@ -355,6 +545,13 @@ fn parse_http_headers(head: &str) -> ParsedHeaders<'_> {
                 host_count += 1;
                 host_ok &= host_allowed(v);
             }
+            "x-qb-token" => {
+                if token.is_some() {
+                    bad_request = Some("duplicate X-QB-Token header");
+                    break;
+                }
+                token = Some(v.trim());
+            }
             _ => {}
         }
     }
@@ -366,6 +563,8 @@ fn parse_http_headers(head: &str) -> ParsedHeaders<'_> {
     ParsedHeaders {
         method,
         path,
+        query,
+        token,
         len,
         browser,
         host_ok,
@@ -378,8 +577,8 @@ fn parse_http_headers(head: &str) -> ParsedHeaders<'_> {
 fn handle_conn(mut s: TcpStream, app: &AppHandle) -> std::io::Result<()> {
     use std::io::ErrorKind;
     let started = Instant::now();
-    s.set_read_timeout(Some(Duration::from_secs(5)))?;
-    s.set_write_timeout(Some(Duration::from_secs(5)))?;
+    s.set_read_timeout(Some(Duration::from_secs(2)))?;
+    s.set_write_timeout(Some(Duration::from_secs(2)))?;
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     let head_end = loop {
@@ -442,7 +641,7 @@ fn handle_conn(mut s: TcpStream, app: &AppHandle) -> std::io::Result<()> {
         };
         body.extend_from_slice(&chunk[..n]);
     }
-    let (code, msg) = route(h.method, h.path, &body, app);
+    let (code, msg) = route(h.method, h.path, h.query, h.token, &body, app);
     respond(&mut s, code, &msg)
 }
 
@@ -479,15 +678,31 @@ fn serve(listener: TcpListener, app: AppHandle) {
 }
 
 /// Tiny HTTP client for talking to an already-running instance on the hook port.
-fn hook_client(method: &str, path: &str) -> Option<String> {
+fn hook_client(method: &str, path: &str, token: Option<&str>) -> Option<String> {
     let addr = SocketAddr::from(([127, 0, 0, 1], HOOK_PORT));
     let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(500)).ok()?;
     s.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
     s.set_write_timeout(Some(Duration::from_secs(2))).ok()?;
-    write!(s, "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{HOOK_PORT}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").ok()?;
+    let auth = token.map(|t| format!("X-QB-Token: {t}\r\n")).unwrap_or_default();
+    write!(s, "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{HOOK_PORT}\r\n{auth}Content-Length: 0\r\nConnection: close\r\n\r\n").ok()?;
     let mut out = Vec::new();
     s.take(8192).read_to_end(&mut out).ok()?;
     Some(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// Single-instance check that cannot be spoofed by whatever process happens to
+/// hold the port: the peer must prove it holds the hook token (challenge
+/// response) before we send the token itself in POST /show. Returns true only
+/// if a verified instance was asked to show itself.
+fn show_verified_peer() -> bool {
+    let Some(token) = env_hook_token().or_else(read_token_file) else { return false };
+    let Some(nonce) = random_hex(16) else { return false };
+    let Some(resp) = hook_client("GET", &format!("/health?nonce={nonce}"), None) else { return false };
+    let expected = format!(r#""proof":"{}""#, sha256_hex(format!("{token}:{nonce}").as_bytes()));
+    if !(resp.starts_with("HTTP/1.") && resp.contains(" 200 ") && resp.contains(&expected)) {
+        return false;
+    }
+    hook_client("POST", "/show", Some(&token)).is_some_and(|r| r.contains(" 200 "))
 }
 
 // ---------- Window helpers ----------
@@ -573,7 +788,7 @@ fn show_capsule_window(app: &AppHandle) {
 //    never sees credentials; agy talks to Google on its own behalf.
 // 2. Codex CLI session logs ($CODEX_HOME or ~/.codex/sessions/**/*.jsonl) — read-only
 //    local files; the last `rate_limits` event carries used_percent + reset time.
-// No browser cookies, no key/token reading, nothing leaves the device from here.
+// No browser cookies, no provider key/token reading, nothing leaves the device from here.
 
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -614,8 +829,11 @@ fn binding<'a>(a: Option<&'a Win>, b: Option<&'a Win>) -> Option<(&'a Win, Vec<&
     }
 }
 
+/// Resolution order: QB_AGY env (handled by caller), then known absolute
+/// install paths, and only finally the bare `agy` name via PATH — a bare name
+/// first would let any writable PATH directory shadow the real CLI.
 fn agy_candidates() -> Vec<String> {
-    let mut v: Vec<String> = vec!["agy".into(), "agy.cmd".into()];
+    let mut v: Vec<String> = Vec::new();
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         v.push(format!(r"{local}\Programs\Antigravity\agy.exe"));
         v.push(format!(r"{local}\Programs\Antigravity\bin\agy.exe"));
@@ -628,6 +846,8 @@ fn agy_candidates() -> Vec<String> {
     if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
         v.push(format!(r"{home}\.local\bin\agy.exe"));
     }
+    v.push("agy".into());
+    v.push("agy.cmd".into());
     let mut seen = std::collections::HashSet::new();
     v.retain(|c| seen.insert(c.to_ascii_lowercase()));
     v
@@ -660,51 +880,89 @@ fn spawn_reader<R: Read + Send + 'static>(r: Option<R>) -> Arc<Mutex<Vec<u8>>> {
 struct CmdOut {
     success: bool,
     timed_out: bool,
+    cancelled: bool,
     stdout: String,
     stderr: String,
 }
 
-fn kill_process_tree(child: &mut std::process::Child) {
+/// Kills a process tree by PID. taskkill itself gets a hard 3s budget so a
+/// hung taskkill cannot wedge the fetch thread (or app shutdown) forever.
+fn kill_pid_tree(pid: u32) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         use std::process::Stdio;
-        let _ = std::process::Command::new("taskkill")
-            .args(["/F", "/T", "/PID", &child.id().to_string()])
+        if let Ok(mut tk) = std::process::Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-            .status();
+            .spawn()
+        {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                match tk.try_wait() {
+                    Ok(Some(_)) | Err(_) => break,
+                    Ok(None) if Instant::now() >= deadline => {
+                        let _ = tk.kill();
+                        let _ = tk.wait();
+                        break;
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+                }
+            }
+        }
     }
+    #[cfg(not(windows))]
+    let _ = pid;
+}
+
+fn kill_process_tree(child: &mut std::process::Child) {
+    kill_pid_tree(child.id());
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// Cancels an in-flight quota fetch: flags the worker and kills the agy tree.
+fn cancel_fetch_now() {
+    CANCEL_FETCH.store(true, Ordering::SeqCst);
+    let pid = AGY_PID.load(Ordering::SeqCst);
+    if pid != 0 {
+        kill_pid_tree(pid);
+    }
 }
 
 fn run_with_timeout(cmd: &mut std::process::Command, timeout: Duration) -> std::io::Result<CmdOut> {
     use std::process::Stdio;
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn()?;
+    AGY_PID.store(child.id(), Ordering::SeqCst);
     let so = spawn_reader(child.stdout.take());
     let se = spawn_reader(child.stderr.take());
     let deadline = Instant::now() + timeout;
-    let (status, timed_out) = loop {
+    let (status, timed_out, cancelled) = loop {
         match child.try_wait()? {
-            Some(st) => break (Some(st), false),
+            Some(st) => break (Some(st), false, false),
+            None if CANCEL_FETCH.load(Ordering::SeqCst) => {
+                kill_process_tree(&mut child);
+                break (None, false, true);
+            }
             None if Instant::now() >= deadline => {
                 kill_process_tree(&mut child);
-                break (None, true);
+                break (None, true, false);
             }
             None => std::thread::sleep(Duration::from_millis(100)),
         }
     };
+    AGY_PID.store(0, Ordering::SeqCst);
     // Give the reader threads a moment to drain; don't block forever on inherited pipes.
     let grace = Instant::now() + Duration::from_secs(1);
     while (Arc::strong_count(&so) > 1 || Arc::strong_count(&se) > 1) && Instant::now() < grace {
         std::thread::sleep(Duration::from_millis(20));
     }
     let take = |b: &Arc<Mutex<Vec<u8>>>| String::from_utf8_lossy(&b.lock().unwrap_or_else(|e| e.into_inner())).into_owned();
-    Ok(CmdOut { success: status.map(|s| s.success()).unwrap_or(false), timed_out, stdout: take(&so), stderr: take(&se) })
+    Ok(CmdOut { success: status.map(|s| s.success()).unwrap_or(false), timed_out, cancelled, stdout: take(&so), stderr: take(&se) })
 }
 
 /// Strips ANSI CSI (`\x1b[...`) and OSC (`\x1b]...`) escape sequences from CLI output.
@@ -746,6 +1004,19 @@ fn strip_ansi(s: &str) -> String {
     out
 }
 
+/// Replaces path-looking tokens with <path> so error text that gets shown and
+/// persisted in localStorage never carries the user's directory layout.
+fn redact_paths(line: &str) -> String {
+    line.split_whitespace()
+        .map(|tok| {
+            let t = tok.trim_matches(|c| matches!(c, '"' | '\'' | '(' | ')' | ','));
+            let looks_path = t.contains(":\\") || t.starts_with('/') || t.starts_with("\\\\") || t.contains("/home/") || t.contains("/Users/");
+            if looks_path { "<path>" } else { tok }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Picks one human-readable line out of noisy CLI output (agy prints glog lines on stderr).
 fn summarize_error(stdout: &str, stderr: &str) -> String {
     let is_noise = |l: &str| {
@@ -764,6 +1035,7 @@ fn summarize_error(stdout: &str, stderr: &str) -> String {
         .or(all.last())
         .copied()
         .unwrap_or("no output");
+    let line = redact_paths(line);
     let mut out: String = line.chars().take(160).collect();
     if line.chars().count() > 160 {
         out.push('…');
@@ -783,6 +1055,9 @@ fn exec_agy_bin(bin: &str) -> Result<CmdOut, std::io::Error> {
 }
 
 fn eval_agy_output(out: CmdOut) -> Result<String, String> {
+    if out.cancelled {
+        return Err("cancelled".into());
+    }
     if out.timed_out {
         return Err(format!("agy usage timed out after {}s", AGY_TIMEOUT.as_secs()));
     }
@@ -808,7 +1083,7 @@ fn run_agy_usage() -> Result<String, String> {
     if let Ok(p) = std::env::var("QB_AGY") {
         let custom = p.trim();
         if !custom.is_empty() {
-            let out = exec_agy_bin(custom).map_err(|e| format!("QB_AGY ({custom}) failed to start: {e}"))?;
+            let out = exec_agy_bin(custom).map_err(|e| format!("QB_AGY failed to start: {}", redact_paths(&e.to_string())))?;
             return eval_agy_output(out);
         }
     }
@@ -828,7 +1103,13 @@ fn run_agy_usage() -> Result<String, String> {
 }
 
 /// Splits a table row on tabs, pipe delimiters (`|` / `│`), or runs of 2+ spaces.
+/// Unicode spaces (NBSP etc.) are normalized first so localized CLI output parses.
 fn split_cols(line: &str) -> Vec<String> {
+    let normalized: String = line
+        .chars()
+        .map(|c| if matches!(c, '\u{a0}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}') { ' ' } else { c })
+        .collect();
+    let line = normalized.as_str();
     let raw: Vec<&str> = if line.contains('\t') {
         line.split('\t').collect()
     } else if line.contains('|') || line.contains('│') {
@@ -853,7 +1134,14 @@ fn window_kind(label: &str) -> Option<&'static str> {
 fn extract_trailing_pct(col: &str) -> Option<(&str, f64)> {
     let trimmed = col.trim();
     let without_pct = trimmed.strip_suffix('%')?.trim_end();
-    let split_idx = without_pct.rfind(|c: char| c.is_whitespace()).map(|i| i + 1).unwrap_or(0);
+    // char_indices + len_utf8: a byte offset +1 would slice inside a multi-byte
+    // whitespace char (e.g. NBSP) and panic.
+    let split_idx = without_pct
+        .char_indices()
+        .rev()
+        .find(|(_, c)| c.is_whitespace())
+        .map(|(i, c)| i + c.len_utf8())
+        .unwrap_or(0);
     let prefix = without_pct[..split_idx].trim();
     let num_str = without_pct[split_idx..].trim();
     let pct = num_str.parse::<f64>().ok().filter(|x| x.is_finite())?;
@@ -898,9 +1186,19 @@ fn parse_agy_pools(text: &str) -> Pools {
             label_parts.push(prefix);
         }
         let Some(window) = window_kind(&label_parts.join(" ")) else { continue };
+        // Semantic check: "Used 19%" must become 81% remaining, never silently
+        // read as 19% remaining. A label with neither (or both) keywords is
+        // rejected outright instead of guessed.
+        let label_lc = label_parts.join(" ").to_ascii_lowercase();
+        let is_used = label_lc.contains("used") || label_lc.contains("usage");
+        let is_remaining = ["remaining", "left", "available"].iter().any(|k| label_lc.contains(k));
+        let remaining = match (is_used, is_remaining) {
+            (true, false) => 100.0 - pct.clamp(0.0, 100.0),
+            (false, true) => pct.clamp(0.0, 100.0),
+            _ => continue,
+        };
         let reset_ms = cols.get(pi + 1).and_then(|r| parse_reset_col(r));
         let label = if window == "weekly" { "weekly" } else { "5h" };
-        let remaining = pct.clamp(0.0, 100.0);
         let cand = Win { label: label.into(), remaining, reset_ms, note: "" };
         match pools.get(&(group, window)) {
             Some(prev) if prev.remaining <= cand.remaining => {}
@@ -999,7 +1297,13 @@ fn parse_codex_line_with_ts(line: &str, file_mtime_ms: u64, now: u64) -> Option<
     let rl = [&v["payload"]["rate_limits"], &v["rate_limits"], &v["payload"]["info"]["rate_limits"]]
         .into_iter()
         .find(|x| x.is_object())?;
-    let event_ms = v["timestamp"].as_str().and_then(parse_rfc3339_ms).unwrap_or(file_mtime_ms);
+    // A future event timestamp (clock skew, copied file, forged log) must not
+    // win "newest" forever: fall back to the file mtime, clamped to now.
+    let event_ms = v["timestamp"]
+        .as_str()
+        .and_then(parse_rfc3339_ms)
+        .filter(|ts| *ts <= now + 300_000)
+        .unwrap_or_else(|| file_mtime_ms.min(now));
     let primary = codex_window(&rl["primary"], event_ms, now);
     let secondary = codex_window(&rl["secondary"], event_ms, now);
     let (ring, others) = binding(primary.as_ref(), secondary.as_ref())?;
@@ -1037,12 +1341,11 @@ fn codex_live_quota() -> Result<LiveQuota, String> {
     }
     walk(&root, 0, &mut files);
     if files.is_empty() {
-        return Err(format!("no Codex session logs in {}", root.display()));
+        return Err("no Codex session logs found".into());
     }
     files.sort_by(|a, b| b.0.cmp(&a.0));
     let now = now_ms();
     let mut best: Option<(u64, LiveQuota)> = None;
-    let mut hits = 0usize;
     for (mtime, path) in files.iter().take(20) {
         // Read only the tail: session files can be large, rate_limits repeats.
         use std::io::{Seek, SeekFrom};
@@ -1059,12 +1362,8 @@ fn codex_live_quota() -> Result<LiveQuota, String> {
         let text = String::from_utf8_lossy(&buf);
         let mtime_ms = mtime.duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
         if let Some((event_ms, q)) = text.lines().rev().find_map(|l| parse_codex_line_with_ts(l, mtime_ms, now)) {
-            hits += 1;
             if best.as_ref().is_none_or(|(best_ts, _)| event_ms > *best_ts) {
                 best = Some((event_ms, q));
-            }
-            if hits >= 5 {
-                break;
             }
         }
     }
@@ -1079,11 +1378,20 @@ impl Drop for FetchGuard {
 }
 
 #[tauri::command]
-fn fetch_quota(app: AppHandle) -> bool {
+fn cancel_fetch() {
+    cancel_fetch_now();
+}
+
+/// Returns a generation id (>0) for the started fetch, or 0 if one is already
+/// running. The frontend ignores live-quota events from older generations.
+#[tauri::command]
+fn fetch_quota(app: AppHandle) -> u64 {
     // agy can be slow; never stack overlapping refreshes.
     if FETCHING.swap(true, Ordering::SeqCst) {
-        return false;
+        return 0;
     }
+    CANCEL_FETCH.store(false, Ordering::SeqCst);
+    let gen = FETCH_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     std::thread::spawn(move || {
         let _guard = FetchGuard;
         let mut providers = serde_json::Map::new();
@@ -1104,6 +1412,7 @@ fn fetch_quota(app: AppHandle) -> bool {
                 "providers": providers.clone(),
                 "errors": errors.clone(),
                 "partial": true,
+                "gen": gen,
                 "ts": now_ms()
             }),
         );
@@ -1126,11 +1435,12 @@ fn fetch_quota(app: AppHandle) -> bool {
                 "providers": providers,
                 "errors": errors,
                 "partial": false,
+                "gen": gen,
                 "ts": now_ms()
             }),
         );
     });
-    true
+    gen
 }
 
 #[tauri::command]
@@ -1141,9 +1451,16 @@ fn launch_flags() -> serde_json::Value {
 // ---------- Commands ----------
 #[tauri::command]
 fn hook_status() -> serde_json::Value {
+    // The token itself is never handed to the frontend; only where to read it.
+    let token_file = match HOOK_TOKEN_FILE.get() {
+        Some(Some(path)) => path.display().to_string(),
+        Some(None) => "QB_HOOK_TOKEN environment variable".to_string(),
+        None => hook_token_file_path().map(|p| p.display().to_string()).unwrap_or_default(),
+    };
     serde_json::json!({
         "listening": HOOK_OK.load(Ordering::Relaxed),
-        "address": format!("127.0.0.1:{HOOK_PORT}")
+        "address": format!("127.0.0.1:{HOOK_PORT}"),
+        "tokenFile": token_file
     })
 }
 
@@ -1178,12 +1495,14 @@ fn main() {
     // Bind before starting Tauri: if the port is held by another AI Quota Board instance,
     // bring that one to the front and exit instead of creating a second tray icon.
     let listener = match TcpListener::bind(("127.0.0.1", HOOK_PORT)) {
-        Ok(l) => Some(l),
+        Ok(l) => {
+            init_hook_token();
+            Some(l)
+        }
         Err(e) => {
-            if hook_client("GET", "/health").is_some_and(|r| {
-                r.starts_with("HTTP/1.") && r.contains(" 200 ") && r.contains(&format!(r#""app":"{APP_TAG}""#))
-            }) {
-                let _ = hook_client("POST", "/show");
+            // Port held: only exit if the holder proves it owns the hook token
+            // (a random process squatting the port cannot fake the proof).
+            if show_verified_peer() {
                 return;
             }
             eprintln!("hook server disabled: {e}");
@@ -1192,7 +1511,7 @@ fn main() {
     };
 
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![hook_status, show_capsule, hide_capsule, show_main, hide_main, set_pinned, fetch_quota, launch_flags])
+        .invoke_handler(tauri::generate_handler![hook_status, show_capsule, hide_capsule, show_main, hide_main, set_pinned, fetch_quota, cancel_fetch, launch_flags])
         .setup(move |app| {
             if let Some(listener) = listener {
                 HOOK_OK.store(true, Ordering::Relaxed);
@@ -1215,7 +1534,11 @@ fn main() {
                 .on_menu_event(|app, e| match e.id.as_ref() {
                     "show" => show_main_at(app, None),
                     "capsule" => show_capsule_window(app),
-                    "quit" => app.exit(0),
+                    "quit" => {
+                        cancel_fetch_now();
+                        cleanup_hook_token();
+                        app.exit(0);
+                    }
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, e| {
@@ -1298,7 +1621,7 @@ mod tests {
     fn agy_parse_variants() {
         let ansi_pipes = "\x1b[36mGemini Models\x1b[0m | Weekly Limit Remaining 42% | 2026-12-12T23:53:58Z (in 3d)\n\
                           Gemini Models | Weekly Limit Remaining 88% | 2026-12-12T23:53:58Z\n\
-                          Claude and GPT Models | Five Hour Limit | 75% | 2026-12-09T03:00:00Z\n";
+                          Claude and GPT Models | Five Hour Limit Remaining | 75% | 2026-12-09T03:00:00Z\n";
         let pools = parse_agy_pools(ansi_pipes);
         assert_eq!(pools[&("gemini", "weekly")].remaining, 42.0); // keeps lowest binding value
         assert_eq!(pools[&("gemini", "weekly")].reset_ms, Some(1_797_119_638_000));
@@ -1341,5 +1664,63 @@ mod tests {
 
         let missing_host = parse_http_headers("POST /task HTTP/1.1\r\nContent-Length: 0");
         assert!(missing_host.bad_request.is_some());
+
+        let with_token = parse_http_headers("POST /task HTTP/1.1\r\nHost: 127.0.0.1:47831\r\nX-QB-Token: abc123\r\nContent-Length: 2");
+        assert_eq!(with_token.token, Some("abc123"));
+        let dup_token = parse_http_headers("POST /task HTTP/1.1\r\nHost: 127.0.0.1:47831\r\nX-QB-Token: a\r\nX-QB-Token: b");
+        assert!(dup_token.bad_request.is_some());
+        let health = parse_http_headers("GET /health?nonce=0123456789abcdef HTTP/1.1\r\nHost: 127.0.0.1:47831");
+        assert_eq!(health.path, "/health");
+        assert_eq!(health.query, "nonce=0123456789abcdef");
+    }
+
+    #[test]
+    fn sha256_and_token() {
+        assert_eq!(sha256_hex(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        assert!(token_eq("secret-token", "secret-token"));
+        assert!(!token_eq("secret-token", "secret-tokeX"));
+        assert!(!token_eq("", ""));
+        assert!(!token_eq("short", "shorter"));
+    }
+
+    #[test]
+    fn agy_used_semantics_and_nbsp() {
+        // "Used 19%" is 81% remaining, never 19% remaining.
+        let pools = parse_agy_pools("Gemini Models\tWeekly Limit Used\t19%\t2026-12-12T23:53:58Z\n");
+        assert_eq!(pools[&("gemini", "weekly")].remaining, 81.0);
+        // No used/remaining keyword: fail closed instead of guessing.
+        assert!(parse_agy_pools("Gemini Models\tWeekly Limit\t19%\t2026-12-12T23:53:58Z\n").is_empty());
+        // Both keywords: ambiguous, rejected.
+        assert!(parse_agy_pools("Gemini Models\tWeekly Used Remaining\t19%\t2026-12-12T23:53:58Z\n").is_empty());
+        // NBSP between label and percent must not panic on slicing.
+        let nbsp = "Gemini Models | Weekly Limit Remaining\u{a0}42% | 2026-12-12T23:53:58Z\n";
+        assert_eq!(parse_agy_pools(nbsp)[&("gemini", "weekly")].remaining, 42.0);
+        assert_eq!(extract_trailing_pct("Remaining\u{a0}42%").map(|(_, p)| p), Some(42.0));
+    }
+
+    #[test]
+    fn agy_path_order_and_redaction() {
+        let cands = agy_candidates();
+        assert_eq!(cands.last().map(String::as_str), Some("agy.cmd"));
+        assert_eq!(cands.get(cands.len() - 2).map(String::as_str), Some("agy"));
+        assert_eq!(redact_paths(r"failed at C:\Users\someone\agy.exe badly"), "failed at <path> badly");
+        assert_eq!(redact_paths("see /home/someone/.codex/log"), "see <path>");
+    }
+
+    #[test]
+    fn codex_future_timestamp() {
+        let now = 1_796_125_000_000u64;
+        // Event timestamp a year in the future: falls back to file mtime (= now),
+        // so it is not treated as eternally newest / never stale.
+        let line = r#"{"timestamp":"2027-12-01T10:00:00Z","payload":{"rate_limits":{"primary":{"used_percent":10,"window_minutes":300}}}}"#;
+        let (ts, q) = parse_codex_line_with_ts(line, now, now).expect("parsed");
+        assert_eq!(ts, now);
+        assert_eq!(q.remaining, 90.0);
+        assert!(!q.stale);
     }
 }

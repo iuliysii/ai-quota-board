@@ -11,7 +11,8 @@ How quota data can (and cannot) be obtained per provider, safest first.
 
 Principles:
 
-- Default zero outbound network: local files + `127.0.0.1` loopback hook only.
+- Default zero outbound network: local files + `127.0.0.1` loopback hook only. Hook POSTs require a per-launch token (`%LOCALAPPDATA%\AIQuotaBoard\hook-token.txt` or `QB_HOOK_TOKEN`); this stops other users/sandboxed processes, while a process already running as you can read the token file (same boundary as Jupyter token files).
+- `agy` is resolved via `QB_AGY`, then known absolute install paths, then PATH last, so a writable PATH directory cannot shadow the real CLI. `agy usage` rows must say Used or Remaining; ambiguous rows are rejected rather than guessed.
 - Any network adapter must show target domain, risk level and data flow before enabling, and stays off until the user explicitly opts in.
-- No key/token/prompt collection or upload, no third-party analytics SDKs.
+- No provider key/token/prompt collection or upload, no third-party analytics SDKs.
 - No browser cookie extraction, ever.

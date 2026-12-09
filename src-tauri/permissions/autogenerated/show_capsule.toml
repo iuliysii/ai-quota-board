@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-show-capsule"
+description = "Enables the show_capsule command without any pre-configured scope."
+commands.allow = ["show_capsule"]
+
+[[permission]]
+identifier = "deny-show-capsule"
+description = "Denies the show_capsule command without any pre-configured scope."
+commands.deny = ["show_capsule"]
