@@ -34,7 +34,7 @@ const RISK = {
 const defaults = () => ({
   settings: { demo: false, unofficial: false, capsule: true, live: false, pinned: false },
   providers: Object.fromEntries(PROVIDERS.map((p) => [p.id, {
-    remaining: 100, resetAt: Date.now() + p.windowH * HOUR, mode: 'manual', prevMode: 'manual', samples: [], detail: '', liveError: '',
+    remaining: 100, resetAt: Date.now() + p.windowH * HOUR, mode: 'manual', prevMode: 'manual', samples: [], sampleResetAt: null, detail: '', liveError: '',
   }])),
 });
 
@@ -54,6 +54,9 @@ function load() {
         const r = d.providers[p.id];
         if (Number.isFinite(sp.remaining)) r.remaining = clamp(sp.remaining, 0, 100);
         r.resetAt = Number.isFinite(sp.resetAt) && sp.resetAt > 0 ? sp.resetAt : null;
+        // Must survive restart too: addSample compares it against the next
+        // resetAt to detect a quota-window switch and drop stale samples.
+        r.sampleResetAt = Number.isFinite(sp.sampleResetAt) && sp.sampleResetAt > 0 ? sp.sampleResetAt : null;
         if (typeof sp.mode === 'string') r.mode = sp.mode;
         if (typeof sp.prevMode === 'string' && RISK[sp.prevMode] && sp.prevMode !== 'live' && sp.prevMode !== 'demo') r.prevMode = sp.prevMode;
         if (typeof sp.detail === 'string') r.detail = sp.detail;
