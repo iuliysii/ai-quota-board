@@ -20,16 +20,26 @@ function capsuleEnabled() {
   try { return JSON.parse(localStorage.getItem('qb.v1') || '{}')?.settings?.capsule !== false; } catch { return true; }
 }
 
+// Truncate by code point, not UTF-16 code unit: String.slice can split a
+// surrogate pair (emoji etc.), leaving a lone surrogate that renders as �
+// and making distinct sources collide as Map keys. Matches the backend's
+// char-based clip in main.rs.
+function clipCodePoints(str, max) {
+  const chars = [...str];
+  return chars.length <= max ? str : chars.slice(0, max).join('');
+}
+
 function upsert(t) {
   if (!t || !PRIORITY[t.status]) return;
   clearTimeout(hideTimer);
   hideTimer = null;
   const now = Date.now();
-  const source = String(t.source || 'hook').slice(0, 32);
+  const source = clipCodePoints(String(t.source || 'hook'), 32);
+  const title = clipCodePoints(String(t.title || 'Untitled task'), 120);
   const prev = tasks.get(source);
   if (!prev && tasks.size >= MAX_TASKS && !evictOne(t.status)) return; // table full of higher-priority tasks
-  const since = prev && prev.status === t.status && prev.title === t.title ? prev.since : now;
-  tasks.set(source, { ...t, source, title: String(t.title || 'Untitled task').slice(0, 120), since, updatedAt: now });
+  const since = prev && prev.status === t.status && prev.title === title ? prev.since : now;
+  tasks.set(source, { ...t, source, title, since, updatedAt: now });
   if (capsuleEnabled()) invoke('show_capsule');
   render();
 }
