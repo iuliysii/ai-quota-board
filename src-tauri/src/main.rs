@@ -44,7 +44,17 @@ static AGY_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new
 static RATE_WINDOW_START: AtomicU64 = AtomicU64::new(0);
 static RATE_COUNT: AtomicUsize = AtomicUsize::new(0);
 static HOOK_TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-static HOOK_TOKEN_FILE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+/// Where hooks can read the token from. FileWriteFailed must stay distinct
+/// from EnvVar: collapsing both into None made the UI claim the token came
+/// from QB_HOOK_TOKEN when the file write had simply failed and hooks could
+/// not read any token at all.
+enum HookTokenSource {
+    EnvVar,
+    File(PathBuf),
+    FileWriteFailed(Option<PathBuf>),
+}
+
+static HOOK_TOKEN_FILE: std::sync::OnceLock<HookTokenSource> = std::sync::OnceLock::new();
 
 // ---------- Hook token auth ----------
 // A random per-launch token gates every POST. It is written to a file under the
@@ -151,7 +161,7 @@ fn init_hook_token() {
         if let Some(path) = hook_token_file_path() {
             let _ = std::fs::remove_file(path);
         }
-        let _ = HOOK_TOKEN_FILE.set(None);
+        let _ = HOOK_TOKEN_FILE.set(HookTokenSource::EnvVar);
         return;
     }
     let token = random_hex(32).unwrap_or_else(|| {
@@ -159,20 +169,27 @@ fn init_hook_token() {
         // rather than running unauthenticated.
         sha256_hex(format!("{}-{}-{:p}", std::process::id(), now_ms(), &HOOK_TOKEN).as_bytes())
     });
-    let file = hook_token_file_path().and_then(|path| {
-        std::fs::create_dir_all(path.parent()?).ok()?;
+    let target = hook_token_file_path();
+    let written = target.as_ref().is_some_and(|path| {
+        let Some(parent) = path.parent() else { return false };
+        if std::fs::create_dir_all(parent).is_err() {
+            return false;
+        }
         // Write via temp + rename so a hook never reads a half-written token.
         let tmp = path.with_extension("txt.tmp");
-        std::fs::write(&tmp, &token).ok()?;
-        std::fs::rename(&tmp, &path).ok()?;
-        Some(path)
+        std::fs::write(&tmp, &token).is_ok() && std::fs::rename(&tmp, path).is_ok()
     });
+    let source = if written {
+        HookTokenSource::File(target.expect("written implies a target path"))
+    } else {
+        HookTokenSource::FileWriteFailed(target)
+    };
     let _ = HOOK_TOKEN.set(token);
-    let _ = HOOK_TOKEN_FILE.set(file);
+    let _ = HOOK_TOKEN_FILE.set(source);
 }
 
 fn cleanup_hook_token() {
-    if let (Some(Some(path)), Some(token)) = (HOOK_TOKEN_FILE.get(), HOOK_TOKEN.get()) {
+    if let (Some(HookTokenSource::File(path)), Some(token)) = (HOOK_TOKEN_FILE.get(), HOOK_TOKEN.get()) {
         if std::fs::read_to_string(path).map(|t| token_eq(t.trim(), token)).unwrap_or(false) {
             let _ = std::fs::remove_file(path);
         }
@@ -1449,14 +1466,27 @@ fn launch_flags() -> serde_json::Value {
 }
 
 // ---------- Commands ----------
+/// Human-readable token location for the UI. Pure so the write-failed state
+/// is unit-testable without touching the global OnceLock.
+fn hook_token_source_label(source: Option<&HookTokenSource>) -> String {
+    match source {
+        Some(HookTokenSource::File(path)) => path.display().to_string(),
+        Some(HookTokenSource::EnvVar) => "QB_HOOK_TOKEN environment variable".to_string(),
+        Some(HookTokenSource::FileWriteFailed(Some(path))) => format!(
+            "unavailable (failed to write {}; set QB_HOOK_TOKEN)",
+            path.display()
+        ),
+        Some(HookTokenSource::FileWriteFailed(None)) => {
+            "unavailable (no token file path; set QB_HOOK_TOKEN)".to_string()
+        }
+        None => hook_token_file_path().map(|p| p.display().to_string()).unwrap_or_default(),
+    }
+}
+
 #[tauri::command]
 fn hook_status() -> serde_json::Value {
     // The token itself is never handed to the frontend; only where to read it.
-    let token_file = match HOOK_TOKEN_FILE.get() {
-        Some(Some(path)) => path.display().to_string(),
-        Some(None) => "QB_HOOK_TOKEN environment variable".to_string(),
-        None => hook_token_file_path().map(|p| p.display().to_string()).unwrap_or_default(),
-    };
+    let token_file = hook_token_source_label(HOOK_TOKEN_FILE.get());
     serde_json::json!({
         "listening": HOOK_OK.load(Ordering::Relaxed),
         "address": format!("127.0.0.1:{HOOK_PORT}"),
@@ -1722,5 +1752,26 @@ mod tests {
         assert_eq!(ts, now);
         assert_eq!(q.remaining, 90.0);
         assert!(!q.stale);
+    }
+
+    #[test]
+    fn hook_token_source_label_distinguishes_write_failure() {
+        // Regression: a failed token-file write used to be reported as
+        // "QB_HOOK_TOKEN environment variable", sending users to check an
+        // env var they never set while hooks could read no token at all.
+        let path = PathBuf::from("hook-token.txt");
+        assert_eq!(
+            hook_token_source_label(Some(&HookTokenSource::File(path.clone()))),
+            "hook-token.txt"
+        );
+        assert_eq!(
+            hook_token_source_label(Some(&HookTokenSource::EnvVar)),
+            "QB_HOOK_TOKEN environment variable"
+        );
+        let failed = hook_token_source_label(Some(&HookTokenSource::FileWriteFailed(Some(path))));
+        assert!(failed.contains("failed to write"), "{failed}");
+        assert!(!failed.contains("environment variable"), "{failed}");
+        let no_path = hook_token_source_label(Some(&HookTokenSource::FileWriteFailed(None)));
+        assert!(no_path.contains("unavailable"), "{no_path}");
     }
 }
