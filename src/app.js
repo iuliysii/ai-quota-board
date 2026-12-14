@@ -403,6 +403,11 @@ listen('quota-update', ({ payload: q }) => {
   if (rec.mode !== 'local-log') { if (rec.mode !== 'live') rec.prevMode = rec.mode; rec.mode = 'local-log'; }
   rec.remaining = clamp(q.remaining, 0, 100);
   if (Number.isFinite(q.resetAt) && q.resetAt > 0) rec.resetAt = q.resetAt;
+  // A push without resetAt (the documented {provider, remaining} form) keeps a
+  // still-future retained reset, but an already-passed one is stale: dropping
+  // it shows "Reset time unknown" instead of "Reset time passed" next to the
+  // fresh remaining value.
+  else if (rec.resetAt && rec.resetAt <= Date.now()) rec.resetAt = null;
   rec.detail = '';
   rec.liveError = '';
   addSample(rec, rec.remaining);
