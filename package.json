@@ -1,13 +1,13 @@
 {
   "name": "ai-quota-board",
   "private": true,
-  "version": "0.1.8",
+  "version": "0.1.9",
   "description": "Open-source Windows tray board for AI quota tracking. Local-only, zero telemetry.",
   "license": "MIT",
   "scripts": {
     "dev": "tauri dev",
     "build": "tauri build",
-    "test": "node scripts/test_quota_update.js",
+    "test": "node scripts/test_quota_update.js && node scripts/test_capsule_demo.js",
     "tauri": "tauri"
   },
   "devDependencies": {

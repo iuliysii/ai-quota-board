@@ -36,10 +36,11 @@ function upsert(t) {
   const now = Date.now();
   const source = clipCodePoints(String(t.source || 'hook'), 32);
   const title = clipCodePoints(String(t.title || 'Untitled task'), 120);
-  const prev = tasks.get(source);
+  const key = t.demo ? `demo:${source}` : source; // demo tasks must not overwrite a real task with the same source
+  const prev = tasks.get(key);
   if (!prev && tasks.size >= MAX_TASKS && !evictOne(t.status)) return; // table full of higher-priority tasks
   const since = prev && prev.status === t.status && prev.title === title ? prev.since : now;
-  tasks.set(source, { ...t, source, title, since, updatedAt: now });
+  tasks.set(key, { ...t, source, title, since, updatedAt: now });
   if (capsuleEnabled()) invoke('show_capsule');
   render();
 }
