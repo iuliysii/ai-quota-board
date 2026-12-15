@@ -98,4 +98,55 @@ assert.strictEqual(rec.resetAt, future, 'future retained resetAt must be kept');
 rec = pushQuota(past, { provider: 'claude', remaining: 42, resetAt: future });
 assert.strictEqual(rec.resetAt, future, 'explicit resetAt must win');
 
+
+// Regression: revoking the Unofficial API opt-in must also gate prevMode.
+// Card in unofficial-api -> Live on (prevMode=unofficial-api) -> opt-in off
+// -> Live off used to restore unofficial-api despite the opt-in being off.
+function bootWith(seed) {
+  const store = { 'qb.v1': JSON.stringify(seed) };
+  const handlers = {}; const els = {};
+  const sandbox = {
+    console, setInterval: () => 0, clearInterval() {}, setTimeout, clearTimeout,
+    localStorage: {
+      getItem: (k) => (k in store ? store[k] : null),
+      setItem: (k, v) => { store[k] = String(v); },
+      removeItem: (k) => { delete store[k]; },
+    },
+    document: {
+      getElementById: (id) => (els[id] ??= makeEl()),
+      createElement: () => makeEl(), addEventListener() {},
+    },
+    window: { __TAURI__: { core: { invoke: () => Promise.resolve(null) },
+      event: { emit() {}, listen: (ev, cb) => { handlers[ev] = cb; } } } },
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(appJs, sandbox);
+  return { els, read: () => JSON.parse(store['qb.v1']) };
+}
+
+{
+  const { els, read } = bootWith({
+    settings: { demo: false, unofficial: true, capsule: true, live: true, pinned: false },
+    providers: { claude: { remaining: 50, resetAt: null, mode: 'live', prevMode: 'unofficial-api',
+      samples: [], sampleResetAt: null, detail: '', liveError: '' } },
+  });
+  els.optUnofficial.onchange({ target: { checked: false } });
+  els.optLive.onchange({ target: { checked: false } });
+  const after = read();
+  assert.strictEqual(after.settings.unofficial, false);
+  assert.strictEqual(after.providers.claude.mode, 'manual',
+    `opt-in revoked: Live off must not restore unofficial-api, got ${after.providers.claude.mode}`);
+}
+// Persisted prevMode with opt-in already off: same gate on Live off.
+{
+  const { els, read } = bootWith({
+    settings: { demo: false, unofficial: false, capsule: true, live: true, pinned: false },
+    providers: { claude: { remaining: 50, resetAt: null, mode: 'live', prevMode: 'unofficial-api',
+      samples: [], sampleResetAt: null, detail: '', liveError: '' } },
+  });
+  els.optLive.onchange({ target: { checked: false } });
+  assert.strictEqual(read().providers.claude.mode, 'manual',
+    'persisted prevMode=unofficial-api with opt-in off must restore manual');
+}
+
 console.log('test_quota_update: ok');

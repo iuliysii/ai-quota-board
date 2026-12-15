@@ -69,6 +69,7 @@ function load() {
   } catch { /* corrupted storage: fall back to defaults */ }
   for (const r of Object.values(d.providers)) {
     if (!RISK[r.mode] || r.mode === 'demo' || (r.mode === 'unofficial-api' && !d.settings.unofficial) || (r.mode === 'live' && !d.settings.live)) r.mode = 'manual';
+    if (r.prevMode === 'unofficial-api' && !d.settings.unofficial) r.prevMode = 'manual';
     if (!d.settings.live) { r.liveError = ''; if (r.detail && r.mode === 'manual') r.detail = ''; }
   }
   return d;
@@ -340,7 +341,10 @@ function bindUI() {
   $('refreshLive').onclick = () => { if (state.settings.live) fetchLive(); };
   $('optUnofficial').onchange = (e) => {
     state.settings.unofficial = e.target.checked;
-    if (!e.target.checked) for (const r of Object.values(state.providers)) if (r.mode === 'unofficial-api') r.mode = 'manual';
+    if (!e.target.checked) for (const r of Object.values(state.providers)) {
+      if (r.mode === 'unofficial-api') r.mode = 'manual';
+      if (r.prevMode === 'unofficial-api') r.prevMode = 'manual';
+    }
     save();
     updateAll();
   };
@@ -450,7 +454,11 @@ function setLive(on, opts = {}) {
     liveGen = 0; // ignore any in-flight result
     invoke('cancel_fetch'); // actually stop the agy subprocess, not just the UI
     for (const r of Object.values(state.providers)) {
-      if (r.mode === 'live') { r.mode = r.prevMode && r.prevMode !== 'live' ? r.prevMode : 'manual'; r.detail = ''; }
+      if (r.mode === 'live') {
+        // Never restore a mode the user has since opted out of.
+        r.mode = r.prevMode && r.prevMode !== 'live' && !(r.prevMode === 'unofficial-api' && !state.settings.unofficial) ? r.prevMode : 'manual';
+        r.detail = '';
+      }
       r.liveError = '';
       if (r.detail && r.detail.startsWith('Live failed:')) r.detail = '';
     }
