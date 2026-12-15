@@ -354,8 +354,11 @@ function bindUI() {
       clearInterval(liveTimer);
       liveTimer = null;
       clearTimeout(liveTimeout);
+      clearTimeout(liveRetry);
+      liveRetry = null;
       liveFetching = false;
-      liveGen = 0;
+      liveSession++;
+      liveMinGen = Math.max(liveMinGen, liveGen + 1);
       livePersisted = false;
       invoke('cancel_fetch');
       localStorage.removeItem(KEY);
@@ -422,9 +425,13 @@ listen('quota-update', ({ payload: q }) => {
 // ---------- Live quota (opt-in) ----------
 // Backend runs official `agy usage` + reads the Codex session log locally,
 // then emits `live-quota`. Off by default; nothing runs until enabled.
-let liveTimer = null, liveFetching = false, liveTimeout = null, liveGen = 0;
+let liveTimer = null, liveFetching = false, liveTimeout = null, liveRetry = null;
+let liveGen = 0, liveMinGen = 1, liveSession = 0;
 function fetchLive() {
   if (!state.settings.live) return;
+  const session = liveSession;
+  clearTimeout(liveRetry);
+  liveRetry = null;
   liveFetching = true;
   $('refreshLive').disabled = true;
   $('liveStatus').textContent = 'Refreshing...';
@@ -434,10 +441,16 @@ function fetchLive() {
     $('refreshLive').disabled = !state.settings.live;
   }, 50000);
   invoke('fetch_quota').then((gen) => {
-    if (!gen) {
+    if (gen > 0) liveGen = Math.max(liveGen, gen);
+    if (session !== liveSession || !state.settings.live) {
+      if (gen > 0) liveMinGen = Math.max(liveMinGen, gen + 1);
+      return;
+    }
+    if (gen > 0) {
+      clearTimeout(liveRetry);
+      liveRetry = null;
+    } else if (liveFetching) {
       $('liveStatus').textContent = 'Refresh already in progress...';
-    } else {
-      liveGen = gen;
     }
   });
 }
@@ -451,7 +464,8 @@ function setLive(on, opts = {}) {
       if (r.mode !== 'live') { r.prevMode = r.mode; r.mode = 'live'; }
     }
   } else {
-    liveGen = 0; // ignore any in-flight result
+    liveSession++;
+    liveMinGen = Math.max(liveMinGen, liveGen + 1); // ignore any in-flight result
     invoke('cancel_fetch'); // actually stop the agy subprocess, not just the UI
     for (const r of Object.values(state.providers)) {
       if (r.mode === 'live') {
@@ -463,6 +477,8 @@ function setLive(on, opts = {}) {
       if (r.detail && r.detail.startsWith('Live failed:')) r.detail = '';
     }
     clearTimeout(liveTimeout);
+    clearTimeout(liveRetry);
+    liveRetry = null;
     liveFetching = false;
   }
   save();
@@ -473,8 +489,27 @@ function setLive(on, opts = {}) {
   updateAll();
 }
 listen('live-quota', ({ payload }) => {
-  if (!state.settings.live || !payload) return;
-  if (payload.gen && liveGen && payload.gen !== liveGen) return; // stale fetch
+  if (!payload) return;
+  if (!state.settings.live) {
+    if (payload.gen > 0) {
+      liveGen = Math.max(liveGen, payload.gen);
+      liveMinGen = Math.max(liveMinGen, payload.gen + 1);
+    }
+    return;
+  }
+  if (payload.gen > 0) {
+    if (payload.gen < liveMinGen || payload.gen < liveGen) {
+      if (payload.partial !== true && liveFetching && liveGen < liveMinGen) {
+        clearTimeout(liveRetry);
+        liveRetry = setTimeout(() => {
+          liveRetry = null;
+          if (liveFetching && liveGen < liveMinGen) fetchLive();
+        }, 0);
+      }
+      return;
+    }
+    liveGen = payload.gen;
+  }
   for (const [id, q] of Object.entries(payload.providers || {})) {
     const rec = state.providers[id];
     if (!rec || rec.mode !== 'live') continue; // respect per-card data source
@@ -493,6 +528,8 @@ listen('live-quota', ({ payload }) => {
   }
   if (payload.partial !== true) {
     clearTimeout(liveTimeout);
+    clearTimeout(liveRetry);
+    liveRetry = null;
     liveFetching = false;
     $('refreshLive').disabled = !state.settings.live;
     $('liveStatus').textContent = errEntries.length
