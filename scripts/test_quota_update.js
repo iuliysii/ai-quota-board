@@ -121,7 +121,7 @@ function bootWith(seed) {
   };
   vm.createContext(sandbox);
   vm.runInContext(appJs, sandbox);
-  return { els, read: () => JSON.parse(store['qb.v1']) };
+  return { els, handlers, read: () => JSON.parse(store['qb.v1']) };
 }
 
 {
@@ -147,6 +147,62 @@ function bootWith(seed) {
   els.optLive.onchange({ target: { checked: false } });
   assert.strictEqual(read().providers.claude.mode, 'manual',
     'persisted prevMode=unofficial-api with opt-in off must restore manual');
+}
+
+// Regression: cross-window burn rate pollution when a resetAt-less push clears
+// an expired resetAt. Clearing resetAt to null must clear stale samples from
+// the prior window (sampleResetAt != null -> resetAt == null), so a subsequent
+// push in the new window with a future resetAt only keeps new-window samples.
+{
+  const { handlers, read } = bootWith({
+    settings: { demo: false, unofficial: false, capsule: true, live: false, pinned: false },
+    providers: {
+      claude: {
+        remaining: 55, resetAt: past, mode: 'local-log', prevMode: 'manual',
+        samples: [{ t: now - 30 * 60e3, r: 60 }, { t: now - 15 * 60e3, r: 55 }],
+        sampleResetAt: past, detail: '', liveError: '',
+      },
+    },
+  });
+  handlers['quota-update']({ payload: { provider: 'claude', remaining: 28 } });
+  let after = read().providers.claude;
+  assert.strictEqual(after.resetAt, null);
+  assert.strictEqual(after.sampleResetAt, null);
+  assert.deepStrictEqual(after.samples.map((s) => s.r), [28],
+    `expired reset cleared to null must drop prior-window samples, got ${JSON.stringify(after.samples.map((s) => s.r))}`);
+
+  handlers['quota-update']({ payload: { provider: 'claude', remaining: 27, resetAt: future } });
+  after = read().providers.claude;
+  assert.strictEqual(after.resetAt, future);
+  assert.strictEqual(after.sampleResetAt, future);
+  assert.deepStrictEqual(after.samples.map((s) => s.r), [28, 27],
+    `new-window push after reset-less push must keep only [28, 27], got ${JSON.stringify(after.samples.map((s) => s.r))}`);
+}
+
+// Guard semantics preserved: still-future resetAt + resetAt-less push keeps
+// samples, small jitter (<=120s) keeps samples, window switch (>120s) clears.
+{
+  const { handlers, read } = bootWith({
+    settings: { demo: false, unofficial: false, capsule: true, live: false, pinned: false },
+    providers: {
+      claude: {
+        remaining: 55, resetAt: future, mode: 'local-log', prevMode: 'manual',
+        samples: [{ t: now - 30 * 60e3, r: 60 }, { t: now - 15 * 60e3, r: 55 }],
+        sampleResetAt: future, detail: '', liveError: '',
+      },
+    },
+  });
+  handlers['quota-update']({ payload: { provider: 'claude', remaining: 50 } });
+  assert.deepStrictEqual(read().providers.claude.samples.map((s) => s.r), [60, 55, 50],
+    'future retained resetAt must preserve samples on resetAt-less push');
+
+  handlers['quota-update']({ payload: { provider: 'claude', remaining: 48, resetAt: future + 60e3 } });
+  assert.deepStrictEqual(read().providers.claude.samples.map((s) => s.r), [60, 55, 50, 48],
+    'resetAt jitter within 120s must preserve samples');
+
+  handlers['quota-update']({ payload: { provider: 'claude', remaining: 45, resetAt: future + 6 * 3600e3 } });
+  assert.deepStrictEqual(read().providers.claude.samples.map((s) => s.r), [45],
+    'switching to a different reset window (>120s) must clear old samples');
 }
 
 console.log('test_quota_update: ok');

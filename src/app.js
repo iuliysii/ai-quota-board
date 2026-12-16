@@ -95,8 +95,10 @@ function addSample(rec, r) {
   const last = rec.samples.at(-1);
   if (last && r > last.r + 1) rec.samples = []; // quota went up (reset/recalibration): old trend is invalid
   // A different reset time means a different quota window (e.g. binding window
-  // switched 5h<->weekly): the step between windows is not burn rate.
-  if (last && rec.resetAt && rec.sampleResetAt && Math.abs(rec.resetAt - rec.sampleResetAt) > 120e3) rec.samples = [];
+  // switched 5h<->weekly), and clearing a previously known reset time to null
+  // (e.g. after the prior window expired) likewise starts a fresh trend: the
+  // step between windows is not burn rate.
+  if (last && rec.sampleResetAt && (!rec.resetAt || Math.abs(rec.resetAt - rec.sampleResetAt) > 120e3)) rec.samples = [];
   rec.sampleResetAt = rec.resetAt || null;
   rec.samples.push({ t: now, r });
   rec.samples = rec.samples.filter((s) => now - s.t <= 6 * HOUR).slice(-300);
