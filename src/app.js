@@ -68,7 +68,8 @@ function load() {
     }
   } catch { /* corrupted storage: fall back to defaults */ }
   for (const r of Object.values(d.providers)) {
-    if (!RISK[r.mode] || r.mode === 'demo' || (r.mode === 'unofficial-api' && !d.settings.unofficial) || (r.mode === 'live' && !d.settings.live)) r.mode = 'manual';
+    if (r.mode === 'live' && !d.settings.live) { r.mode = r.prevMode; r.detail = ''; }
+    if (!RISK[r.mode] || r.mode === 'demo' || (r.mode === 'unofficial-api' && !d.settings.unofficial)) r.mode = 'manual';
     if (r.prevMode === 'unofficial-api' && !d.settings.unofficial) r.prevMode = 'manual';
     if (!d.settings.live) { r.liveError = ''; if (r.detail && r.mode === 'manual') r.detail = ''; }
   }

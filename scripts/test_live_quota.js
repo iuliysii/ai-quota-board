@@ -36,16 +36,8 @@ function makeEl() {
   };
 }
 
-function bootLive(liveOn = true) {
-  const store = {
-    'qb.v1': JSON.stringify({
-      settings: { demo: false, unofficial: false, capsule: true, live: liveOn, pinned: false },
-      providers: {
-        codex: { remaining: 80, resetAt: null, mode: liveOn ? 'live' : 'manual', prevMode: 'manual', samples: [], sampleResetAt: null, detail: '', liveError: '' },
-        gemini: { remaining: 80, resetAt: null, mode: liveOn ? 'live' : 'manual', prevMode: 'manual', samples: [], sampleResetAt: null, detail: '', liveError: '' },
-      },
-    }),
-  };
+function bootWithSeed(seed, launchFlags = null) {
+  const store = { 'qb.v1': JSON.stringify(seed) };
   const handlers = {};
   const els = {};
   const pendingFetches = [];
@@ -70,6 +62,7 @@ function bootLive(liveOn = true) {
         core: {
           invoke: (cmd) => {
             if (cmd === 'fetch_quota') return new Promise((resolve) => pendingFetches.push(resolve));
+            if (cmd === 'launch_flags') return Promise.resolve(launchFlags);
             return Promise.resolve(null);
           },
         },
@@ -88,7 +81,18 @@ function bootLive(liveOn = true) {
     pendingFetches,
     read: () => JSON.parse(store['qb.v1']),
     liveError: (id) => vm.runInContext(`state.providers.${id}.liveError`, sandbox),
+    provider: (id) => vm.runInContext(`state.providers.${id}`, sandbox),
   };
+}
+
+function bootLive(liveOn = true) {
+  return bootWithSeed({
+    settings: { demo: false, unofficial: false, capsule: true, live: liveOn, pinned: false },
+    providers: {
+      codex: { remaining: 80, resetAt: null, mode: liveOn ? 'live' : 'manual', prevMode: 'manual', samples: [], sampleResetAt: null, detail: '', liveError: '' },
+      gemini: { remaining: 80, resetAt: null, mode: liveOn ? 'live' : 'manual', prevMode: 'manual', samples: [], sampleResetAt: null, detail: '', liveError: '' },
+    },
+  });
 }
 
 const flush = () => new Promise((r) => setImmediate(r));
@@ -178,6 +182,69 @@ const nextTick = () => new Promise((r) => setTimeout(r, 10));
 
     // Clean up retry/timeout timers so Node exits cleanly.
     els.optLive.onchange({ target: { checked: false } });
+  }
+
+  // Case 4: After a --live session (disk has settings.live=false, mode='live',
+  // prevMode='local-log'), relaunching with --live and then turning Live off
+  // must restore mode='local-log' instead of flattening prevMode to 'manual'.
+  {
+    const { els, read, provider } = bootWithSeed({
+      settings: { demo: false, unofficial: false, capsule: true, live: false, pinned: false },
+      providers: {
+        claude: {
+          remaining: 72, resetAt: null, mode: 'live', prevMode: 'local-log',
+          samples: [], sampleResetAt: null, detail: 'Claude 5h', liveError: '',
+        },
+      },
+    }, { live: true });
+    await flush();
+    assert.strictEqual(provider('claude').mode, 'live', '--live launch flag must activate live mode');
+    assert.strictEqual(provider('claude').prevMode, 'local-log', 'prevMode must stay local-log across --live boot');
+    assert.strictEqual(read().settings.live, false, '--live launch flag must remain session-only on disk');
+
+    els.optLive.onchange({ target: { checked: false } });
+    assert.strictEqual(provider('claude').mode, 'local-log', 'turning Live off after --live relaunch must restore local-log');
+    assert.strictEqual(provider('claude').detail, '', 'stale live detail must be cleared after turning Live off');
+    assert.strictEqual(read().providers.claude.mode, 'local-log', 'persisted mode after Live off must be local-log');
+  }
+
+  // Case 5: Same post-(--live) seed booted without --live restores local-log
+  // directly and clears stale live detail (without regressing manual detail cleanup).
+  {
+    const { provider } = bootWithSeed({
+      settings: { demo: false, unofficial: false, capsule: true, live: false, pinned: false },
+      providers: {
+        claude: {
+          remaining: 72, resetAt: null, mode: 'live', prevMode: 'local-log',
+          samples: [], sampleResetAt: null, detail: 'Claude 5h', liveError: '',
+        },
+        gemini: {
+          remaining: 60, resetAt: null, mode: 'manual', prevMode: 'manual',
+          samples: [], sampleResetAt: null, detail: 'stale detail', liveError: '',
+        },
+      },
+    }, { live: false });
+    await flush();
+    assert.strictEqual(provider('claude').mode, 'local-log', 'boot without --live must restore prevMode=local-log');
+    assert.strictEqual(provider('claude').detail, '', 'restored local-log card must clear stale live detail');
+    assert.strictEqual(provider('gemini').detail, '', 'manual card must still clear stale detail when live is off');
+  }
+
+  // Case 6: prevMode='unofficial-api' with unofficial=false must still gate to manual.
+  {
+    const { provider } = bootWithSeed({
+      settings: { demo: false, unofficial: false, capsule: true, live: false, pinned: false },
+      providers: {
+        claude: {
+          remaining: 50, resetAt: null, mode: 'live', prevMode: 'unofficial-api',
+          samples: [], sampleResetAt: null, detail: 'agy usage', liveError: '',
+        },
+      },
+    }, { live: false });
+    await flush();
+    assert.strictEqual(provider('claude').mode, 'manual', 'prevMode=unofficial-api without opt-in must restore manual');
+    assert.strictEqual(provider('claude').prevMode, 'manual', 'prevMode=unofficial-api without opt-in must be gated to manual');
+    assert.strictEqual(provider('claude').detail, '', 'stale live detail must be cleared when falling back to manual');
   }
 
   console.log('test_live_quota: ok');
