@@ -44,14 +44,15 @@ static AGY_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new
 static RATE_WINDOW_START: AtomicU64 = AtomicU64::new(0);
 static RATE_COUNT: AtomicUsize = AtomicUsize::new(0);
 static HOOK_TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-/// Where hooks can read the token from. FileWriteFailed must stay distinct
-/// from EnvVar: collapsing both into None made the UI claim the token came
-/// from QB_HOOK_TOKEN when the file write had simply failed and hooks could
-/// not read any token at all.
+/// Where hooks can read the token from. FileWriteFailed and the EnvTooShort*
+/// variants must stay distinct from EnvVar and File: collapsing them made the
+/// UI misreport the active token source while hooks got 401.
 enum HookTokenSource {
     EnvVar,
     File(PathBuf),
     FileWriteFailed(Option<PathBuf>),
+    EnvTooShortFile(PathBuf),
+    EnvTooShortFileWriteFailed(Option<PathBuf>),
 }
 
 static HOOK_TOKEN_FILE: std::sync::OnceLock<HookTokenSource> = std::sync::OnceLock::new();
@@ -141,29 +142,62 @@ fn hook_token_file_path() -> Option<PathBuf> {
     Some(Path::new(&home).join(".ai-quota-board").join("hook-token.txt"))
 }
 
-fn env_hook_token() -> Option<String> {
-    std::env::var("QB_HOOK_TOKEN").ok().map(|v| v.trim().to_string()).filter(|v| v.len() >= 16)
+const MIN_HOOK_TOKEN_LEN: usize = 16;
+
+#[derive(Debug, PartialEq, Eq)]
+enum EnvHookToken {
+    UnsetOrEmpty,
+    TooShort,
+    Valid(String),
+}
+
+impl EnvHookToken {
+    fn into_valid(self) -> Option<String> {
+        match self {
+            Self::Valid(t) => Some(t),
+            Self::UnsetOrEmpty | Self::TooShort => None,
+        }
+    }
+}
+
+fn classify_env_hook_token(raw: Option<&str>) -> EnvHookToken {
+    let Some(trimmed) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return EnvHookToken::UnsetOrEmpty;
+    };
+    if trimmed.len() >= MIN_HOOK_TOKEN_LEN {
+        EnvHookToken::Valid(trimmed.to_string())
+    } else {
+        EnvHookToken::TooShort
+    }
+}
+
+fn env_hook_token() -> EnvHookToken {
+    classify_env_hook_token(std::env::var("QB_HOOK_TOKEN").ok().as_deref())
 }
 
 fn read_token_file() -> Option<String> {
     let path = hook_token_file_path()?;
     let t = std::fs::read_to_string(path).ok()?;
     let t = t.trim().to_string();
-    (t.len() >= 16).then_some(t)
+    (t.len() >= MIN_HOOK_TOKEN_LEN).then_some(t)
 }
 
 /// Called only after this instance successfully bound the hook port, so a
 /// second instance never clobbers the running instance's token file.
 fn init_hook_token() {
-    if let Some(t) = env_hook_token() {
-        let _ = HOOK_TOKEN.set(t);
-        // Env-managed token: remove any stale file so hooks don't read a dead token.
-        if let Some(path) = hook_token_file_path() {
-            let _ = std::fs::remove_file(path);
+    let env_too_short = match env_hook_token() {
+        EnvHookToken::Valid(t) => {
+            let _ = HOOK_TOKEN.set(t);
+            // Env-managed token: remove any stale file so hooks don't read a dead token.
+            if let Some(path) = hook_token_file_path() {
+                let _ = std::fs::remove_file(path);
+            }
+            let _ = HOOK_TOKEN_FILE.set(HookTokenSource::EnvVar);
+            return;
         }
-        let _ = HOOK_TOKEN_FILE.set(HookTokenSource::EnvVar);
-        return;
-    }
+        EnvHookToken::TooShort => true,
+        EnvHookToken::UnsetOrEmpty => false,
+    };
     let token = random_hex(32).unwrap_or_else(|| {
         // OS RNG failure is near-impossible; fall back to a hashed pid/time mix
         // rather than running unauthenticated.
@@ -179,17 +213,22 @@ fn init_hook_token() {
         let tmp = path.with_extension("txt.tmp");
         std::fs::write(&tmp, &token).is_ok() && std::fs::rename(&tmp, path).is_ok()
     });
-    let source = if written {
-        HookTokenSource::File(target.expect("written implies a target path"))
-    } else {
-        HookTokenSource::FileWriteFailed(target)
+    let source = match (env_too_short, written) {
+        (false, true) => HookTokenSource::File(target.expect("written implies a target path")),
+        (false, false) => HookTokenSource::FileWriteFailed(target),
+        (true, true) => HookTokenSource::EnvTooShortFile(target.expect("written implies a target path")),
+        (true, false) => HookTokenSource::EnvTooShortFileWriteFailed(target),
     };
     let _ = HOOK_TOKEN.set(token);
     let _ = HOOK_TOKEN_FILE.set(source);
 }
 
 fn cleanup_hook_token() {
-    if let (Some(HookTokenSource::File(path)), Some(token)) = (HOOK_TOKEN_FILE.get(), HOOK_TOKEN.get()) {
+    let path = match HOOK_TOKEN_FILE.get() {
+        Some(HookTokenSource::File(p) | HookTokenSource::EnvTooShortFile(p)) => Some(p),
+        _ => None,
+    };
+    if let (Some(path), Some(token)) = (path, HOOK_TOKEN.get()) {
         if std::fs::read_to_string(path).map(|t| token_eq(t.trim(), token)).unwrap_or(false) {
             let _ = std::fs::remove_file(path);
         }
@@ -712,7 +751,7 @@ fn hook_client(method: &str, path: &str, token: Option<&str>) -> Option<String> 
 /// response) before we send the token itself in POST /show. Returns true only
 /// if a verified instance was asked to show itself.
 fn show_verified_peer() -> bool {
-    let Some(token) = env_hook_token().or_else(read_token_file) else { return false };
+    let Some(token) = env_hook_token().into_valid().or_else(read_token_file) else { return false };
     let Some(nonce) = random_hex(16) else { return false };
     let Some(resp) = hook_client("GET", &format!("/health?nonce={nonce}"), None) else { return false };
     let expected = format!(r#""proof":"{}""#, sha256_hex(format!("{token}:{nonce}").as_bytes()));
@@ -1479,6 +1518,17 @@ fn hook_token_source_label(source: Option<&HookTokenSource>) -> String {
         Some(HookTokenSource::FileWriteFailed(None)) => {
             "unavailable (no token file path; set QB_HOOK_TOKEN)".to_string()
         }
+        Some(HookTokenSource::EnvTooShortFile(path)) => format!(
+            "{} (QB_HOOK_TOKEN ignored: must be at least {MIN_HOOK_TOKEN_LEN} characters)",
+            path.display()
+        ),
+        Some(HookTokenSource::EnvTooShortFileWriteFailed(Some(path))) => format!(
+            "unavailable (QB_HOOK_TOKEN ignored: must be at least {MIN_HOOK_TOKEN_LEN} characters; failed to write {})",
+            path.display()
+        ),
+        Some(HookTokenSource::EnvTooShortFileWriteFailed(None)) => format!(
+            "unavailable (QB_HOOK_TOKEN ignored: must be at least {MIN_HOOK_TOKEN_LEN} characters; no token file path)"
+        ),
         None => hook_token_file_path().map(|p| p.display().to_string()).unwrap_or_default(),
     }
 }
@@ -1760,18 +1810,54 @@ mod tests {
         // "QB_HOOK_TOKEN environment variable", sending users to check an
         // env var they never set while hooks could read no token at all.
         let path = PathBuf::from("hook-token.txt");
-        assert_eq!(
-            hook_token_source_label(Some(&HookTokenSource::File(path.clone()))),
-            "hook-token.txt"
-        );
-        assert_eq!(
-            hook_token_source_label(Some(&HookTokenSource::EnvVar)),
-            "QB_HOOK_TOKEN environment variable"
-        );
-        let failed = hook_token_source_label(Some(&HookTokenSource::FileWriteFailed(Some(path))));
+        let file_label = hook_token_source_label(Some(&HookTokenSource::File(path.clone())));
+        let env_label = hook_token_source_label(Some(&HookTokenSource::EnvVar));
+        assert_eq!(file_label, "hook-token.txt");
+        assert_eq!(env_label, "QB_HOOK_TOKEN environment variable");
+        let failed = hook_token_source_label(Some(&HookTokenSource::FileWriteFailed(Some(path.clone()))));
         assert!(failed.contains("failed to write"), "{failed}");
         assert!(!failed.contains("environment variable"), "{failed}");
         let no_path = hook_token_source_label(Some(&HookTokenSource::FileWriteFailed(None)));
         assert!(no_path.contains("unavailable"), "{no_path}");
+
+        // Regression: a short QB_HOOK_TOKEN (< 16 chars) falls back to the
+        // random token file; the UI must say the env var was ignored and show
+        // the actual file path instead of silently looking like normal File.
+        let short_file = hook_token_source_label(Some(&HookTokenSource::EnvTooShortFile(path.clone())));
+        assert!(short_file.contains("QB_HOOK_TOKEN") && short_file.contains("ignored"), "{short_file}");
+        assert!(short_file.contains("16"), "{short_file}");
+        assert!(short_file.contains("hook-token.txt"), "{short_file}");
+        assert_ne!(short_file, file_label);
+        assert_ne!(short_file, env_label);
+
+        let short_failed = hook_token_source_label(Some(&HookTokenSource::EnvTooShortFileWriteFailed(Some(path))));
+        assert!(short_failed.contains("unavailable"), "{short_failed}");
+        assert!(short_failed.contains("QB_HOOK_TOKEN") && short_failed.contains("ignored"), "{short_failed}");
+        assert!(short_failed.contains("16"), "{short_failed}");
+        assert!(short_failed.contains("failed to write") && short_failed.contains("hook-token.txt"), "{short_failed}");
+
+        let short_no_path = hook_token_source_label(Some(&HookTokenSource::EnvTooShortFileWriteFailed(None)));
+        assert!(short_no_path.contains("unavailable"), "{short_no_path}");
+        assert!(short_no_path.contains("QB_HOOK_TOKEN") && short_no_path.contains("ignored"), "{short_no_path}");
+        assert!(short_no_path.contains("no token file path"), "{short_no_path}");
+    }
+
+    #[test]
+    fn classify_env_hook_token_three_states() {
+        assert_eq!(classify_env_hook_token(None), EnvHookToken::UnsetOrEmpty);
+        assert_eq!(classify_env_hook_token(Some("")), EnvHookToken::UnsetOrEmpty);
+        assert_eq!(classify_env_hook_token(Some("   \t\r\n ")), EnvHookToken::UnsetOrEmpty);
+
+        assert_eq!(classify_env_hook_token(Some("short")), EnvHookToken::TooShort);
+        assert_eq!(classify_env_hook_token(Some("  123456789012345  ")), EnvHookToken::TooShort);
+
+        assert_eq!(
+            classify_env_hook_token(Some("1234567890123456")),
+            EnvHookToken::Valid("1234567890123456".to_string())
+        );
+        assert_eq!(
+            classify_env_hook_token(Some("  0123456789abcdef  ")),
+            EnvHookToken::Valid("0123456789abcdef".to_string())
+        );
     }
 }

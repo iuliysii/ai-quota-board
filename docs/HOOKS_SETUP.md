@@ -5,7 +5,9 @@ per-launch hook token in the `X-QB-Token` header. On each start the app writes a
 fresh random token to `%LOCALAPPDATA%\AIQuotaBoard\hook-token.txt` (your user
 profile only); read it in your hook script. Alternatively set the `QB_HOOK_TOKEN`
 environment variable (16+ characters) before launching the app and use that value
-in hooks — then no token file is written. Requests without a valid token get
+in hooks — then no token file is written. Values shorter than 16 characters are
+ignored and the app falls back to the token file (noted in the board's hook
+status). Requests without a valid token get
 `401`; browser-originated requests are rejected; POSTs are rate-limited.
 
 Push task state:
