@@ -247,5 +247,65 @@ const nextTick = () => new Promise((r) => setTimeout(r, 10));
     assert.strictEqual(provider('claude').detail, '', 'stale live detail must be cleared when falling back to manual');
   }
 
+  // Case 7: Stale live-quota readings update remaining/resetAt/detail for display
+  // without polluting samples or sampleResetAt; a subsequent fresh reading
+  // (stale: false) resumes sampling normally.
+  {
+    const initialResetAt = Date.now() + 3 * 3600e3;
+    const seedSample = { t: Date.now() - 3600e3, r: 90 };
+    const { handlers, pendingFetches, read, provider } = bootWithSeed({
+      settings: { demo: false, unofficial: false, capsule: true, live: true, pinned: false },
+      providers: {
+        codex: {
+          remaining: 90, resetAt: initialResetAt, mode: 'live', prevMode: 'manual',
+          samples: [seedSample], sampleResetAt: initialResetAt, detail: 'Codex 5h', liveError: '',
+        },
+      },
+    });
+    pendingFetches.shift()(1);
+    await flush();
+
+    handlers['live-quota']({
+      payload: {
+        gen: 1,
+        partial: false,
+        providers: {
+          codex: {
+            remaining: 20,
+            resetAtMs: initialResetAt + 3600e3,
+            detail: 'Codex 5h · stale (8h ago)',
+            stale: true,
+          },
+        },
+        errors: {},
+      },
+    });
+    assert.strictEqual(provider('codex').remaining, 20, 'stale payload must still update remaining');
+    assert.strictEqual(provider('codex').detail, 'Codex 5h · stale (8h ago)', 'stale payload must still update detail');
+    assert.strictEqual(provider('codex').samples.length, 1, 'stale payload must not append a sample');
+    assert.strictEqual(provider('codex').sampleResetAt, initialResetAt, 'stale payload must not overwrite sampleResetAt');
+    assert.strictEqual(read().providers.codex.samples.length, 1, 'persisted samples must remain unchanged on stale payload');
+
+    handlers['live-quota']({
+      payload: {
+        gen: 2,
+        partial: false,
+        providers: {
+          codex: {
+            remaining: 80,
+            resetAtMs: initialResetAt,
+            detail: 'Codex 5h',
+            stale: false,
+          },
+        },
+        errors: {},
+      },
+    });
+    assert.strictEqual(provider('codex').remaining, 80, 'fresh payload must update remaining');
+    assert.strictEqual(provider('codex').detail, 'Codex 5h', 'fresh payload must update detail');
+    assert.strictEqual(provider('codex').samples.length, 2, 'fresh payload (stale: false) must append a sample');
+    assert.strictEqual(provider('codex').samples[1].r, 80, 'appended fresh sample must record new remaining');
+  }
+
   console.log('test_live_quota: ok');
 })();

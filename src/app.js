@@ -521,7 +521,7 @@ listen('live-quota', ({ payload }) => {
     rec.resetAt = Number.isFinite(reset) && reset > 0 ? reset : null;
     rec.detail = q.detail || q.source || '';
     rec.liveError = '';
-    addSample(rec, rec.remaining);
+    if (!q.stale) addSample(rec, rec.remaining);
   }
   const errEntries = Object.entries(payload.errors || {});
   for (const [id, err] of errEntries) {
