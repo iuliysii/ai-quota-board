@@ -13,7 +13,7 @@ const RUNNING_TTL = 30 * 60 * 1000; // a running task with no update for 30 min 
 const WAITING_TTL = 2 * 60 * 60 * 1000; // waiting_approval is kept longest, but not forever
 const MAX_TASKS = 32; // bound the table: hook sources are arbitrary strings
 const TTL = { completed: COMPLETED_TTL, running: RUNNING_TTL, waiting_approval: WAITING_TTL };
-const tasks = new Map(); // source -> task
+const tasks = new Map(); // (real|demo):source -> task
 let hideTimer = null;
 
 function capsuleEnabled() {
@@ -36,25 +36,35 @@ function upsert(t) {
   const now = Date.now();
   const source = clipCodePoints(String(t.source || 'hook'), 32);
   const title = clipCodePoints(String(t.title || 'Untitled task'), 120);
-  const key = t.demo ? `demo:${source}` : source; // demo tasks must not overwrite a real task with the same source
+  const isDemo = Boolean(t.demo);
+  const key = `${isDemo ? 'demo' : 'real'}:${source}`; // real and demo namespaces are disjoint for any source
   const prev = tasks.get(key);
-  if (!prev && tasks.size >= MAX_TASKS && !evictOne(t.status)) return; // table full of higher-priority tasks
+  if (!prev && tasks.size >= MAX_TASKS && !evictOne(t.status, isDemo)) return; // table full of higher-priority tasks
   const since = prev && prev.status === t.status && prev.title === title ? prev.since : now;
-  tasks.set(key, { ...t, source, title, since, updatedAt: now });
+  tasks.set(key, { ...t, demo: isDemo, source, title, since, updatedAt: now });
   if (capsuleEnabled()) invoke('show_capsule');
   render();
 }
 
-// Make room for a new source: evict the oldest completed, then running, then
-// waiting task. A non-waiting newcomer never evicts a waiting_approval task.
-function evictOne(incomingStatus) {
-  for (const status of ['completed', 'running', 'waiting_approval']) {
-    if (status === 'waiting_approval' && incomingStatus !== 'waiting_approval') return false;
-    let oldest = null;
-    for (const [k, t] of tasks) {
-      if (t.status === status && (!oldest || t.updatedAt < oldest[1].updatedAt)) oldest = [k, t];
+// Make room for a new source: demo newcomers can only evict demo tasks; real
+// newcomers evict demo tasks first, then real tasks. Within the same class,
+// evict the oldest completed, then running, then waiting task, and a
+// non-waiting newcomer never evicts a waiting_approval task.
+function evictOne(incomingStatus, incomingDemo) {
+  const passes = incomingDemo
+    ? [{ demo: true, protectWaiting: true }]
+    : [{ demo: true, protectWaiting: false }, { demo: false, protectWaiting: true }];
+  for (const { demo, protectWaiting } of passes) {
+    for (const status of ['completed', 'running', 'waiting_approval']) {
+      if (protectWaiting && status === 'waiting_approval' && incomingStatus !== 'waiting_approval') break;
+      let oldest = null;
+      for (const [k, t] of tasks) {
+        if (Boolean(t.demo) === demo && t.status === status && (!oldest || t.updatedAt < oldest[1].updatedAt)) {
+          oldest = [k, t];
+        }
+      }
+      if (oldest) { tasks.delete(oldest[0]); return true; }
     }
-    if (oldest) { tasks.delete(oldest[0]); return true; }
   }
   return false;
 }
