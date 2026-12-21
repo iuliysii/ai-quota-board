@@ -135,13 +135,17 @@ const toLocalInput = (ms) => {
 };
 
 function etaText(v, mode) {
-  if (clamp(v.remaining, 0, 100) <= 0) return { text: 'Quota exhausted', cls: 'warn' };
-  const rate = burnRate(v.samples || []);
-  if (rate == null) return { text: mode === 'manual' ? 'Burn rate: calibrate again later for an ETA' : 'Burn rate: collecting samples...', cls: '' };
-  if (rate < 0.1) return { text: 'Burn ~0%/h · idle', cls: 'ok' };
-  const emptyAt = v.samples.at(-1).t + (v.remaining / rate) * HOUR;
-  const rs = `Burn ${rate.toFixed(1)}%/h`;
   const now = Date.now();
+  const suppressed = { text: mode === 'manual' ? 'Burn rate: calibrate again later for an ETA' : 'Burn rate: collecting samples...', cls: '' };
+  if (v.resetAt && v.resetAt <= now) return suppressed;
+  if (clamp(v.remaining, 0, 100) <= 0) return { text: 'Quota exhausted', cls: 'warn' };
+  const s = (v.samples || []).filter((x) => now - x.t <= 6 * HOUR);
+  if (s.length >= 2 && now - s.at(-1).t > s.at(-1).t - s[0].t) return suppressed;
+  const rate = burnRate(s);
+  if (rate == null) return suppressed;
+  if (rate < 0.1) return { text: 'Burn ~0%/h · idle', cls: 'ok' };
+  const emptyAt = s.at(-1).t + (v.remaining / rate) * HOUR;
+  const rs = `Burn ${rate.toFixed(1)}%/h`;
   if (v.resetAt && v.resetAt > now && emptyAt >= v.resetAt) return { text: `${rs} · lasts until reset`, cls: 'ok' };
   const left = emptyAt - now;
   return { text: left > 0 ? `${rs} · empty in ~${fmtDur(left)}` : `${rs} · likely exhausted`, cls: 'warn' };
