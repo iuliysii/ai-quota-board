@@ -34,7 +34,7 @@ const RISK = {
 const defaults = () => ({
   settings: { demo: false, unofficial: false, capsule: true, live: false, pinned: false },
   providers: Object.fromEntries(PROVIDERS.map((p) => [p.id, {
-    remaining: 100, resetAt: Date.now() + p.windowH * HOUR, mode: 'manual', prevMode: 'manual', samples: [], sampleResetAt: null, detail: '', liveError: '',
+    remaining: 100, resetAt: Date.now() + p.windowH * HOUR, mode: 'manual', prevMode: 'manual', samples: [], sampleResetAt: null, detail: '', liveError: '', stale: false,
   }])),
 });
 
@@ -60,6 +60,7 @@ function load() {
         if (typeof sp.mode === 'string') r.mode = sp.mode;
         if (typeof sp.prevMode === 'string' && RISK[sp.prevMode] && sp.prevMode !== 'live' && sp.prevMode !== 'demo') r.prevMode = sp.prevMode;
         if (typeof sp.detail === 'string') r.detail = sp.detail;
+        r.stale = sp.stale === true;
         r.liveError = ''; // transient, not persisted
         if (Array.isArray(sp.samples)) {
           r.samples = sp.samples.filter((x) => x && Number.isFinite(x.t) && Number.isFinite(x.r)).slice(-300);
@@ -72,6 +73,7 @@ function load() {
     if (!RISK[r.mode] || r.mode === 'demo' || (r.mode === 'unofficial-api' && !d.settings.unofficial)) r.mode = 'manual';
     if (r.prevMode === 'unofficial-api' && !d.settings.unofficial) r.prevMode = 'manual';
     if (!d.settings.live) { r.liveError = ''; if (r.detail && r.mode === 'manual') r.detail = ''; }
+    if (r.mode !== 'live') r.stale = false;
   }
   return d;
 }
@@ -221,6 +223,7 @@ function saveForm(id) {
   let mode = f.mode.value;
   if (!RISK[mode] || mode === 'demo' || (mode === 'unofficial-api' && !state.settings.unofficial) || (mode === 'live' && !state.settings.live)) mode = 'manual';
   rec.mode = mode;
+  rec.stale = false;
   if (mode !== 'live') { rec.prevMode = mode; rec.detail = ''; rec.liveError = ''; }
   addSample(rec, rec.remaining);
   save();
@@ -236,9 +239,11 @@ function update(id) {
   c.pct.textContent = `${Math.round(pct)}%`;
 
   const mode = state.settings.demo ? 'demo' : v.mode;
+  const stale = mode === 'live' && !!v.stale;
   const risk = RISK[mode];
-  c.badge.textContent = risk.label;
-  c.badge.className = `badge ${risk.cls}`;
+  c.el.classList.toggle('stale', stale);
+  c.badge.textContent = stale ? 'Live · stale' : risk.label;
+  c.badge.className = `badge ${stale ? 'stale' : risk.cls}`;
   c.badge.title = risk.tip;
 
   const left = v.resetAt ? v.resetAt - Date.now() : null;
@@ -424,6 +429,7 @@ listen('quota-update', ({ payload: q }) => {
   else if (rec.resetAt && rec.resetAt <= Date.now()) rec.resetAt = null;
   rec.detail = '';
   rec.liveError = '';
+  rec.stale = false;
   addSample(rec, rec.remaining);
   save();
   update(q.provider);
@@ -480,6 +486,7 @@ function setLive(on, opts = {}) {
         r.mode = r.prevMode && r.prevMode !== 'live' && !(r.prevMode === 'unofficial-api' && !state.settings.unofficial) ? r.prevMode : 'manual';
         r.detail = '';
       }
+      r.stale = false;
       r.liveError = '';
       if (r.detail && r.detail.startsWith('Live failed:')) r.detail = '';
     }
@@ -524,6 +531,7 @@ listen('live-quota', ({ payload }) => {
     const reset = q.resetAtMs || (q.resetAt ? Date.parse(q.resetAt) : NaN);
     rec.resetAt = Number.isFinite(reset) && reset > 0 ? reset : null;
     rec.detail = q.detail || q.source || '';
+    rec.stale = Boolean(q.stale);
     rec.liveError = '';
     if (!q.stale) addSample(rec, rec.remaining);
   }

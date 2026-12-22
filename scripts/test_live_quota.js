@@ -18,9 +18,22 @@ const assert = require('assert');
 const appJs = fs.readFileSync(path.join(__dirname, '..', 'src', 'app.js'), 'utf8');
 
 function makeEl() {
+  const classes = new Set();
   return {
     style: {},
-    classList: { add() {}, toggle() {}, contains: () => true },
+    classList: {
+      add: (c) => classes.add(c),
+      remove: (c) => classes.delete(c),
+      toggle: (c, force) => {
+        if (force === undefined) {
+          if (classes.has(c)) { classes.delete(c); return false; }
+          classes.add(c); return true;
+        }
+        if (force) { classes.add(c); return true; }
+        classes.delete(c); return false;
+      },
+      contains: (c) => classes.has(c),
+    },
     querySelector: () => makeEl(),
     appendChild() {},
     elements: {
@@ -37,7 +50,7 @@ function makeEl() {
 }
 
 function bootWithSeed(seed, launchFlags = null) {
-  const store = { 'qb.v1': JSON.stringify(seed) };
+  const store = seed == null ? {} : { 'qb.v1': JSON.stringify(seed) };
   const handlers = {};
   const els = {};
   const pendingFetches = [];
@@ -82,6 +95,7 @@ function bootWithSeed(seed, launchFlags = null) {
     read: () => JSON.parse(store['qb.v1']),
     liveError: (id) => vm.runInContext(`state.providers.${id}.liveError`, sandbox),
     provider: (id) => vm.runInContext(`state.providers.${id}`, sandbox),
+    card: (id) => vm.runInContext(`cards.${id}`, sandbox),
   };
 }
 
@@ -247,13 +261,14 @@ const nextTick = () => new Promise((r) => setTimeout(r, 10));
     assert.strictEqual(provider('claude').detail, '', 'stale live detail must be cleared when falling back to manual');
   }
 
-  // Case 7: Stale live-quota readings update remaining/resetAt/detail for display
-  // without polluting samples or sampleResetAt; a subsequent fresh reading
-  // (stale: false) resumes sampling normally.
+  // Case 7: Stale live-quota readings update remaining/resetAt/detail and mark
+  // stale state + rendering without polluting samples or sampleResetAt; a
+  // subsequent fresh reading (stale: false or omitted) clears stale and
+  // resumes sampling normally. Demo mode remains unaffected.
   {
     const initialResetAt = Date.now() + 3 * 3600e3;
     const seedSample = { t: Date.now() - 3600e3, r: 90 };
-    const { handlers, pendingFetches, read, provider } = bootWithSeed({
+    const { els, handlers, pendingFetches, read, provider, liveError, card } = bootWithSeed({
       settings: { demo: false, unofficial: false, capsule: true, live: true, pinned: false },
       providers: {
         codex: {
@@ -282,13 +297,35 @@ const nextTick = () => new Promise((r) => setTimeout(r, 10));
     });
     assert.strictEqual(provider('codex').remaining, 20, 'stale payload must still update remaining');
     assert.strictEqual(provider('codex').detail, 'Codex 5h · stale (8h ago)', 'stale payload must still update detail');
+    assert.strictEqual(provider('codex').stale, true, 'stale payload must mark provider stale=true');
+    assert.strictEqual(read().providers.codex.stale, true, 'stale=true must be persisted');
     assert.strictEqual(provider('codex').samples.length, 1, 'stale payload must not append a sample');
     assert.strictEqual(provider('codex').sampleResetAt, initialResetAt, 'stale payload must not overwrite sampleResetAt');
     assert.strictEqual(read().providers.codex.samples.length, 1, 'persisted samples must remain unchanged on stale payload');
+    assert.strictEqual(card('codex').pct.textContent, '20%', 'stale card must still show remaining percentage');
+    assert.strictEqual(card('codex').badge.textContent, 'Live · stale', 'stale live card must show Live · stale badge');
+    assert.strictEqual(card('codex').badge.className, 'badge stale', 'stale live badge must use stale class');
+    assert.strictEqual(card('codex').el.classList.contains('stale'), true, 'stale live card must carry stale class');
+
+    // Demo mode must not inherit stale live styling; turning demo off restores stale state.
+    els.demoToggle.onchange({ target: { checked: true } });
+    assert.strictEqual(card('codex').badge.textContent, 'Demo', 'demo mode must still show Demo badge');
+    assert.strictEqual(card('codex').el.classList.contains('stale'), false, 'demo card must not have stale class');
+    els.demoToggle.onchange({ target: { checked: false } });
+    assert.strictEqual(card('codex').badge.textContent, 'Live · stale', 'exiting demo must restore Live · stale badge');
+    assert.strictEqual(card('codex').el.classList.contains('stale'), true, 'exiting demo must restore stale class');
+
+    // A refresh error keeps persisted stale=true while still stripping transient liveError on disk.
+    handlers['live-quota']({
+      payload: { gen: 2, partial: false, providers: {}, errors: { codex: 'read failed' } },
+    });
+    assert.strictEqual(liveError('codex'), 'read failed', 'liveError must remain in memory');
+    assert.strictEqual(read().providers.codex.liveError, '', 'save must still strip liveError');
+    assert.strictEqual(read().providers.codex.stale, true, 'error-only payload must keep persisted stale=true');
 
     handlers['live-quota']({
       payload: {
-        gen: 2,
+        gen: 3,
         partial: false,
         providers: {
           codex: {
@@ -303,8 +340,146 @@ const nextTick = () => new Promise((r) => setTimeout(r, 10));
     });
     assert.strictEqual(provider('codex').remaining, 80, 'fresh payload must update remaining');
     assert.strictEqual(provider('codex').detail, 'Codex 5h', 'fresh payload must update detail');
+    assert.strictEqual(provider('codex').stale, false, 'fresh payload (stale: false) must clear stale');
+    assert.strictEqual(read().providers.codex.stale, false, 'cleared stale must be persisted as false');
+    assert.strictEqual(card('codex').badge.textContent, 'Live', 'fresh live card must restore Live badge');
+    assert.strictEqual(card('codex').badge.className, 'badge ok', 'fresh live badge must restore ok class');
+    assert.strictEqual(card('codex').el.classList.contains('stale'), false, 'fresh live card must remove stale class');
     assert.strictEqual(provider('codex').samples.length, 2, 'fresh payload (stale: false) must append a sample');
     assert.strictEqual(provider('codex').samples[1].r, 80, 'appended fresh sample must record new remaining');
+
+    // Missing stale field in live-quota payload must default to false.
+    handlers['live-quota']({
+      payload: { gen: 4, partial: false, providers: { codex: { remaining: 25, detail: 'Codex 5h · stale', stale: true } }, errors: {} },
+    });
+    assert.strictEqual(provider('codex').stale, true);
+    handlers['live-quota']({
+      payload: { gen: 5, partial: false, providers: { codex: { remaining: 75, detail: 'Codex 5h' } }, errors: {} },
+    });
+    assert.strictEqual(provider('codex').stale, false, 'missing q.stale must be treated as false');
+    assert.strictEqual(read().providers.codex.stale, false);
+    assert.strictEqual(card('codex').badge.textContent, 'Live');
+    assert.strictEqual(card('codex').el.classList.contains('stale'), false);
+  }
+
+  // Case 8: quota-update local push, saveForm manual calibration (both staying
+  // live and switching mode), and setLive(false) must all clear stale to false.
+  {
+    const seedStaleLive = (prevMode = 'manual') => ({
+      settings: { demo: false, unofficial: false, capsule: true, live: true, pinned: false },
+      providers: {
+        codex: {
+          remaining: 30, resetAt: null, mode: 'live', prevMode,
+          samples: [], sampleResetAt: null, detail: 'Codex 5h · stale (9h ago)', liveError: '', stale: true,
+        },
+      },
+    });
+
+    // 8a: quota-update clears stale and switches to Local log.
+    {
+      const { els, handlers, read, provider, card } = bootWithSeed(seedStaleLive());
+      assert.strictEqual(provider('codex').stale, true);
+      assert.strictEqual(card('codex').badge.textContent, 'Live · stale');
+      handlers['quota-update']({ payload: { provider: 'codex', remaining: 66 } });
+      assert.strictEqual(provider('codex').mode, 'local-log');
+      assert.strictEqual(provider('codex').stale, false, 'quota-update must clear stale');
+      assert.strictEqual(read().providers.codex.stale, false, 'quota-update must persist stale=false');
+      assert.strictEqual(card('codex').badge.textContent, 'Local log');
+      assert.strictEqual(card('codex').el.classList.contains('stale'), false, 'quota-update must remove stale class');
+      els.optLive.onchange({ target: { checked: false } });
+    }
+
+    // 8b: saveForm manual calibration clears stale even when mode stays live,
+    // and when mode switches to manual.
+    {
+      const { els, read, provider, card } = bootWithSeed(seedStaleLive());
+      const f = card('codex').form.elements;
+      f.remaining.value = '62';
+      f.resetAt.value = '';
+      f.mode.value = 'live';
+      card('codex').form.onsubmit({ preventDefault() {} });
+      assert.strictEqual(provider('codex').mode, 'live');
+      assert.strictEqual(provider('codex').stale, false, 'manual calibration keeping live mode must clear stale');
+      assert.strictEqual(read().providers.codex.stale, false, 'manual calibration must persist stale=false');
+      assert.strictEqual(card('codex').badge.textContent, 'Live');
+      assert.strictEqual(card('codex').el.classList.contains('stale'), false);
+      els.optLive.onchange({ target: { checked: false } });
+    }
+    {
+      const { els, read, provider, card } = bootWithSeed(seedStaleLive());
+      const f = card('codex').form.elements;
+      f.remaining.value = '58';
+      f.resetAt.value = '';
+      f.mode.value = 'manual';
+      card('codex').form.onsubmit({ preventDefault() {} });
+      assert.strictEqual(provider('codex').mode, 'manual');
+      assert.strictEqual(provider('codex').stale, false, 'manual calibration switching to manual must clear stale');
+      assert.strictEqual(read().providers.codex.stale, false);
+      assert.strictEqual(card('codex').badge.textContent, 'Manual');
+      assert.strictEqual(card('codex').el.classList.contains('stale'), false);
+      els.optLive.onchange({ target: { checked: false } });
+    }
+
+    // 8c: setLive(false) restores prevMode and clears stale.
+    {
+      const { els, read, provider, card } = bootWithSeed(seedStaleLive('local-log'));
+      els.optLive.onchange({ target: { checked: false } });
+      assert.strictEqual(provider('codex').mode, 'local-log');
+      assert.strictEqual(provider('codex').stale, false, 'turning Live off must clear stale');
+      assert.strictEqual(read().providers.codex.stale, false, 'turning Live off must persist stale=false');
+      assert.strictEqual(card('codex').badge.textContent, 'Local log');
+      assert.strictEqual(card('codex').el.classList.contains('stale'), false);
+    }
+  }
+
+  // Case 9: load() preserves persisted stale=true only for active live cards
+  // and resets stale to false for all non-live cards and defaults.
+  {
+    const fresh = bootWithSeed(null);
+    assert.strictEqual(fresh.provider('codex').stale, false, 'defaults must initialize stale=false');
+    assert.strictEqual(fresh.card('codex').el.classList.contains('stale'), false);
+
+    const mixed = bootWithSeed({
+      settings: { demo: false, unofficial: false, capsule: true, live: true, pinned: false },
+      providers: {
+        codex: {
+          remaining: 25, resetAt: null, mode: 'live', prevMode: 'manual',
+          samples: [], sampleResetAt: null, detail: 'Codex 5h · stale (8h ago)', liveError: '', stale: true,
+        },
+        gemini: {
+          remaining: 70, resetAt: null, mode: 'manual', prevMode: 'manual',
+          samples: [], sampleResetAt: null, detail: '', liveError: '', stale: true,
+        },
+        claude: {
+          remaining: 60, resetAt: null, mode: 'local-log', prevMode: 'local-log',
+          samples: [], sampleResetAt: null, detail: '', liveError: '', stale: true,
+        },
+      },
+    });
+    assert.strictEqual(mixed.provider('codex').stale, true, 'load must preserve stale=true when mode is live');
+    assert.strictEqual(mixed.card('codex').badge.textContent, 'Live · stale', 'persisted stale live card must render Live · stale on boot');
+    assert.strictEqual(mixed.card('codex').el.classList.contains('stale'), true);
+    assert.strictEqual(mixed.provider('gemini').stale, false, 'load must clear persisted stale for manual card');
+    assert.strictEqual(mixed.card('gemini').badge.textContent, 'Manual');
+    assert.strictEqual(mixed.card('gemini').el.classList.contains('stale'), false);
+    assert.strictEqual(mixed.provider('claude').stale, false, 'load must clear persisted stale for local-log card');
+    assert.strictEqual(mixed.card('claude').badge.textContent, 'Local log');
+    assert.strictEqual(mixed.card('claude').el.classList.contains('stale'), false);
+    mixed.els.optLive.onchange({ target: { checked: false } });
+
+    const liveOff = bootWithSeed({
+      settings: { demo: false, unofficial: false, capsule: true, live: false, pinned: false },
+      providers: {
+        codex: {
+          remaining: 25, resetAt: null, mode: 'live', prevMode: 'local-log',
+          samples: [], sampleResetAt: null, detail: 'Codex 5h · stale (8h ago)', liveError: '', stale: true,
+        },
+      },
+    });
+    assert.strictEqual(liveOff.provider('codex').mode, 'local-log');
+    assert.strictEqual(liveOff.provider('codex').stale, false, 'load with settings.live=false must reset stale to false');
+    assert.strictEqual(liveOff.card('codex').badge.textContent, 'Local log');
+    assert.strictEqual(liveOff.card('codex').el.classList.contains('stale'), false);
   }
 
   console.log('test_live_quota: ok');
