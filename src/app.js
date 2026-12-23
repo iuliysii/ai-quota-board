@@ -224,7 +224,9 @@ function saveForm(id) {
   if (!RISK[mode] || mode === 'demo' || (mode === 'unofficial-api' && !state.settings.unofficial) || (mode === 'live' && !state.settings.live)) mode = 'manual';
   rec.mode = mode;
   rec.stale = false;
-  if (mode !== 'live') { rec.prevMode = mode; rec.detail = ''; rec.liveError = ''; }
+  rec.detail = '';
+  rec.liveError = '';
+  if (mode !== 'live') rec.prevMode = mode;
   addSample(rec, rec.remaining);
   save();
   c.form.classList.add('hidden');

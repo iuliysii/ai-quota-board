@@ -482,5 +482,50 @@ const nextTick = () => new Promise((r) => setTimeout(r, 10));
     assert.strictEqual(liveOff.card('codex').el.classList.contains('stale'), false);
   }
 
+  // Case 10: Manual calibration on a Live card keeping mode='live' must clear
+  // stale detail and liveError (both in memory, DOM subtitle, and persisted state)
+  // while leaving prevMode intact.
+  {
+    const { els, handlers, pendingFetches, read, provider, liveError, card } = bootWithSeed({
+      settings: { demo: false, unofficial: false, capsule: true, live: true, pinned: false },
+      providers: {
+        codex: {
+          remaining: 30, resetAt: null, mode: 'live', prevMode: 'local-log',
+          samples: [], sampleResetAt: null, detail: 'Codex 5h · stale (9h ago)', liveError: '', stale: true,
+        },
+      },
+    });
+    pendingFetches.shift()(1);
+    await flush();
+    handlers['live-quota']({
+      payload: { gen: 1, partial: false, providers: {}, errors: { codex: 'read failed' } },
+    });
+    assert.strictEqual(provider('codex').stale, true);
+    assert.strictEqual(provider('codex').detail, 'Codex 5h · stale (9h ago)');
+    assert.strictEqual(liveError('codex'), 'read failed');
+    assert.ok(card('codex').sub.textContent.includes('stale'), 'precondition: subtitle shows stale detail');
+    assert.ok(card('codex').sub.textContent.includes('refresh failed'), 'precondition: subtitle shows refresh failed');
+
+    const f = card('codex').form.elements;
+    f.remaining.value = '64';
+    f.resetAt.value = '';
+    f.mode.value = 'live';
+    card('codex').form.onsubmit({ preventDefault() {} });
+
+    assert.strictEqual(provider('codex').remaining, 64, 'manual calibration must save new remaining %');
+    assert.strictEqual(provider('codex').mode, 'live', 'mode must stay live');
+    assert.strictEqual(provider('codex').prevMode, 'local-log', 'prevMode must remain unchanged when saving as live');
+    assert.strictEqual(provider('codex').stale, false, 'manual calibration must clear stale');
+    assert.strictEqual(provider('codex').detail, '', 'manual calibration keeping live must clear stale detail');
+    assert.strictEqual(liveError('codex'), '', 'manual calibration keeping live must clear liveError');
+    assert.strictEqual(read().providers.codex.remaining, 64, 'persisted remaining must update');
+    assert.strictEqual(read().providers.codex.stale, false, 'persisted stale must be false');
+    assert.strictEqual(read().providers.codex.detail, '', 'persisted detail must be empty');
+    assert.strictEqual(card('codex').badge.textContent, 'Live');
+    assert.ok(!card('codex').sub.textContent.includes('stale'), 'subtitle must not keep old stale detail');
+    assert.ok(!card('codex').sub.textContent.includes('refresh failed'), 'subtitle must not keep old refresh failed notice');
+    els.optLive.onchange({ target: { checked: false } });
+  }
+
   console.log('test_live_quota: ok');
 })();
