@@ -241,12 +241,15 @@ function update(id) {
   c.pct.textContent = `${Math.round(pct)}%`;
 
   const mode = state.settings.demo ? 'demo' : v.mode;
-  const stale = mode === 'live' && !!v.stale;
+  const liveErr = mode === 'live' && !!v.liveError;
+  // Refresh failure leaves the previous numbers on screen, so treat the card
+  // as stale even when the backend never marked the payload stale.
+  const stale = mode === 'live' && (!!v.stale || liveErr);
   const risk = RISK[mode];
   c.el.classList.toggle('stale', stale);
-  c.badge.textContent = stale ? 'Live · stale' : risk.label;
-  c.badge.className = `badge ${stale ? 'stale' : risk.cls}`;
-  c.badge.title = risk.tip;
+  c.badge.textContent = liveErr ? 'Live · refresh failed' : stale ? 'Live · stale' : risk.label;
+  c.badge.className = `badge ${liveErr ? 'warn' : stale ? 'stale' : risk.cls}`;
+  c.badge.title = liveErr ? `Last refresh failed: ${v.liveError}` : risk.tip;
 
   const left = v.resetAt ? v.resetAt - Date.now() : null;
   c.reset.textContent = left == null ? 'Reset time unknown' : left > 0 ? `Resets in ${fmtDur(left)}` : 'Reset time passed · recalibrate';
@@ -257,9 +260,10 @@ function update(id) {
   let sub = v.detail
     ? (last ? `${v.detail} · ${ago(last.t)}` : v.detail)
     : last ? `Updated ${ago(last.t)}` : 'Never calibrated';
-  if (!state.settings.demo && v.mode === 'live' && v.liveError) sub += ` · refresh failed`;
+  // Prepend so the 380px ellipsis footer cannot hide the failure notice.
+  if (liveErr) sub = `Refresh failed · ${sub}`;
   c.sub.textContent = sub;
-  c.sub.title = v.liveError && !state.settings.demo ? `${sub}\nLast error: ${v.liveError}` : sub;
+  c.sub.title = liveErr ? `${sub}\nLast error: ${v.liveError}` : sub;
   c.btn.disabled = state.settings.demo;
   c.btn.title = state.settings.demo ? 'Turn off demo mode to calibrate' : 'Edit remaining % and reset time';
 }
@@ -454,6 +458,7 @@ function fetchLive() {
   liveTimeout = setTimeout(() => {
     liveFetching = false;
     $('refreshLive').disabled = !state.settings.live;
+    if (state.settings.live) $('liveStatus').textContent = 'Refresh timed out';
   }, 50000);
   invoke('fetch_quota').then((gen) => {
     if (gen > 0) liveGen = Math.max(liveGen, gen);
@@ -465,7 +470,8 @@ function fetchLive() {
       clearTimeout(liveRetry);
       liveRetry = null;
     } else if (liveFetching) {
-      $('liveStatus').textContent = 'Refresh already in progress...';
+      // gen === 0: backend already fetching. invoke() maps failures to null.
+      $('liveStatus').textContent = gen === 0 ? 'Refresh already in progress...' : 'Refresh failed';
     }
   });
 }
@@ -542,6 +548,7 @@ listen('live-quota', ({ payload }) => {
     const rec = state.providers[id];
     if (!rec || rec.mode !== 'live') continue;
     rec.liveError = String(err);
+    rec.stale = true; // previous numbers may now be outdated
   }
   if (payload.partial !== true) {
     clearTimeout(liveTimeout);

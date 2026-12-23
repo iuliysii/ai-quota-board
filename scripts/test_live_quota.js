@@ -49,17 +49,30 @@ function makeEl() {
   };
 }
 
-function bootWithSeed(seed, launchFlags = null) {
+function bootWithSeed(seed, launchFlags = null, opts = {}) {
   const store = seed == null ? {} : { 'qb.v1': JSON.stringify(seed) };
   const handlers = {};
   const els = {};
   const pendingFetches = [];
+  const timeouts = [];
+  let timeoutSeq = 1;
   const sandbox = {
     console,
     setInterval: () => 0,
     clearInterval() {},
-    setTimeout,
-    clearTimeout,
+    setTimeout: opts.captureTimeouts
+      ? (fn, ms) => {
+          const id = timeoutSeq++;
+          timeouts.push({ id, fn, ms, cleared: false });
+          return id;
+        }
+      : setTimeout,
+    clearTimeout: opts.captureTimeouts
+      ? (id) => {
+          const t = timeouts.find((x) => x.id === id);
+          if (t) t.cleared = true;
+        }
+      : clearTimeout,
     localStorage: {
       getItem: (k) => (k in store ? store[k] : null),
       setItem: (k, v) => { store[k] = String(v); },
@@ -74,7 +87,10 @@ function bootWithSeed(seed, launchFlags = null) {
       __TAURI__: {
         core: {
           invoke: (cmd) => {
-            if (cmd === 'fetch_quota') return new Promise((resolve) => pendingFetches.push(resolve));
+            if (cmd === 'fetch_quota') {
+              if (typeof opts.fetchQuota === 'function') return opts.fetchQuota();
+              return new Promise((resolve) => pendingFetches.push(resolve));
+            }
             if (cmd === 'launch_flags') return Promise.resolve(launchFlags);
             return Promise.resolve(null);
           },
@@ -92,6 +108,13 @@ function bootWithSeed(seed, launchFlags = null) {
     els,
     handlers,
     pendingFetches,
+    timeouts,
+    fireTimeout(ms) {
+      const t = timeouts.find((x) => !x.cleared && x.ms === ms);
+      assert.ok(t, `expected an active ${ms}ms timeout`);
+      t.cleared = true;
+      t.fn();
+    },
     read: () => JSON.parse(store['qb.v1']),
     liveError: (id) => vm.runInContext(`state.providers.${id}.liveError`, sandbox),
     provider: (id) => vm.runInContext(`state.providers.${id}`, sandbox),
@@ -322,6 +345,11 @@ const nextTick = () => new Promise((r) => setTimeout(r, 10));
     assert.strictEqual(liveError('codex'), 'read failed', 'liveError must remain in memory');
     assert.strictEqual(read().providers.codex.liveError, '', 'save must still strip liveError');
     assert.strictEqual(read().providers.codex.stale, true, 'error-only payload must keep persisted stale=true');
+    assert.strictEqual(card('codex').badge.textContent, 'Live · refresh failed', 'refresh error must show Live · refresh failed on the badge');
+    assert.strictEqual(card('codex').badge.className, 'badge warn', 'refresh error badge must use warn class');
+    assert.strictEqual(card('codex').el.classList.contains('stale'), true, 'refresh error must mark the card stale');
+    assert.ok(card('codex').sub.textContent.startsWith('Refresh failed · '), 'refresh error must prepend Refresh failed so it cannot ellipsis away');
+    assert.ok(card('codex').sub.title.includes('Last error: read failed'), 'full refresh error must stay in the footer title');
 
     handlers['live-quota']({
       payload: {
@@ -504,7 +532,8 @@ const nextTick = () => new Promise((r) => setTimeout(r, 10));
     assert.strictEqual(provider('codex').detail, 'Codex 5h · stale (9h ago)');
     assert.strictEqual(liveError('codex'), 'read failed');
     assert.ok(card('codex').sub.textContent.includes('stale'), 'precondition: subtitle shows stale detail');
-    assert.ok(card('codex').sub.textContent.includes('refresh failed'), 'precondition: subtitle shows refresh failed');
+    assert.ok(card('codex').sub.textContent.startsWith('Refresh failed · '), 'precondition: subtitle prepends Refresh failed');
+    assert.strictEqual(card('codex').badge.textContent, 'Live · refresh failed', 'precondition: badge shows Live · refresh failed');
 
     const f = card('codex').form.elements;
     f.remaining.value = '64';
@@ -523,7 +552,96 @@ const nextTick = () => new Promise((r) => setTimeout(r, 10));
     assert.strictEqual(read().providers.codex.detail, '', 'persisted detail must be empty');
     assert.strictEqual(card('codex').badge.textContent, 'Live');
     assert.ok(!card('codex').sub.textContent.includes('stale'), 'subtitle must not keep old stale detail');
-    assert.ok(!card('codex').sub.textContent.includes('refresh failed'), 'subtitle must not keep old refresh failed notice');
+    assert.ok(!card('codex').sub.textContent.includes('Refresh failed'), 'subtitle must not keep old refresh failed notice');
+    assert.strictEqual(card('codex').badge.textContent, 'Live', 'manual calibration must restore Live badge');
+    els.optLive.onchange({ target: { checked: false } });
+  }
+
+  // Case 11: A refresh error on a previously fresh live card must mark the
+  // card stale, show Live · refresh failed on the badge, and prepend the
+  // failure notice so it stays visible at 380px width.
+  {
+    const { els, handlers, pendingFetches, read, provider, liveError, card } = bootWithSeed({
+      settings: { demo: false, unofficial: false, capsule: true, live: true, pinned: false },
+      providers: {
+        gemini: {
+          remaining: 81, resetAt: Date.now() + 3 * 3600e3, mode: 'live', prevMode: 'manual',
+          samples: [{ t: Date.now() - 60e3, r: 81 }], sampleResetAt: Date.now() + 3 * 3600e3,
+          detail: 'Gemini weekly · 5h 95% left · agy usage', liveError: '', stale: false,
+        },
+      },
+    });
+    pendingFetches.shift()(1);
+    await flush();
+    handlers['live-quota']({
+      payload: {
+        gen: 1, partial: false,
+        providers: { gemini: { remaining: 81, detail: 'Gemini weekly · 5h 95% left · agy usage', stale: false } },
+        errors: {},
+      },
+    });
+    assert.strictEqual(card('gemini').badge.textContent, 'Live');
+    assert.strictEqual(provider('gemini').stale, false);
+
+    handlers['live-quota']({
+      payload: { gen: 2, partial: false, providers: {}, errors: { gemini: 'agy usage timed out after 45s' } },
+    });
+    assert.strictEqual(liveError('gemini'), 'agy usage timed out after 45s');
+    assert.strictEqual(provider('gemini').remaining, 81, 'refresh error must keep previous remaining');
+    assert.strictEqual(provider('gemini').stale, true, 'refresh error must mark provider stale');
+    assert.strictEqual(read().providers.gemini.stale, true, 'refresh-error stale must persist');
+    assert.strictEqual(card('gemini').badge.textContent, 'Live · refresh failed');
+    assert.strictEqual(card('gemini').badge.className, 'badge warn');
+    assert.strictEqual(card('gemini').el.classList.contains('stale'), true);
+    assert.ok(card('gemini').sub.textContent.startsWith('Refresh failed · '), `footer must prepend Refresh failed, got: ${card('gemini').sub.textContent}`);
+    assert.ok(card('gemini').badge.title.includes('agy usage timed out after 45s'), 'badge title must keep the full error');
+    assert.ok(card('gemini').sub.title.includes('Last error: agy usage timed out after 45s'));
+    els.optLive.onchange({ target: { checked: false } });
+  }
+
+  // Case 12: invoke('fetch_quota') failure (null) must show Refresh failed,
+  // not Refresh already in progress. gen === 0 remains the in-progress path.
+  {
+    const { els, pendingFetches } = bootLive(true);
+    pendingFetches.shift()(null);
+    await flush();
+    assert.strictEqual(els.liveStatus.textContent, 'Refresh failed', 'invoke failure must show Refresh failed');
+    assert.notStrictEqual(els.liveStatus.textContent, 'Refresh already in progress...');
+    els.optLive.onchange({ target: { checked: false } });
+  }
+  {
+    const { els, pendingFetches } = bootLive(true);
+    pendingFetches.shift()(0);
+    await flush();
+    assert.strictEqual(els.liveStatus.textContent, 'Refresh already in progress...', 'gen === 0 must keep already-in-progress status');
+    els.optLive.onchange({ target: { checked: false } });
+  }
+  {
+    const { els } = bootWithSeed({
+      settings: { demo: false, unofficial: false, capsule: true, live: true, pinned: false },
+      providers: {
+        codex: { remaining: 80, resetAt: null, mode: 'live', prevMode: 'manual', samples: [], sampleResetAt: null, detail: '', liveError: '' },
+      },
+    }, null, { fetchQuota: () => Promise.reject(new Error('ipc down')) });
+    await flush();
+    assert.strictEqual(els.liveStatus.textContent, 'Refresh failed', 'rejected invoke must show Refresh failed');
+    els.optLive.onchange({ target: { checked: false } });
+  }
+
+  // Case 13: the 50s UI timeout must replace Refreshing... with Refresh timed out.
+  {
+    const { els, pendingFetches, fireTimeout } = bootWithSeed({
+      settings: { demo: false, unofficial: false, capsule: true, live: true, pinned: false },
+      providers: {
+        codex: { remaining: 80, resetAt: null, mode: 'live', prevMode: 'manual', samples: [], sampleResetAt: null, detail: '', liveError: '' },
+      },
+    }, null, { captureTimeouts: true });
+    pendingFetches.shift()(1);
+    await flush();
+    assert.strictEqual(els.liveStatus.textContent, 'Refreshing...');
+    fireTimeout(50000);
+    assert.strictEqual(els.liveStatus.textContent, 'Refresh timed out', '50s timeout must update liveStatus');
+    assert.strictEqual(els.refreshLive.disabled, false, 'timeout must re-enable Refresh');
     els.optLive.onchange({ target: { checked: false } });
   }
 
