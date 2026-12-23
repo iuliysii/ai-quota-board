@@ -601,30 +601,52 @@ const nextTick = () => new Promise((r) => setTimeout(r, 10));
 
   // Case 12: invoke('fetch_quota') failure (null) must show Refresh failed,
   // not Refresh already in progress. gen === 0 remains the in-progress path.
+  // Invoke failure must also re-enable Refresh immediately and clear the 50s
+  // timeout so it cannot later overwrite the status with Refresh timed out.
   {
-    const { els, pendingFetches } = bootLive(true);
-    pendingFetches.shift()(null);
-    await flush();
-    assert.strictEqual(els.liveStatus.textContent, 'Refresh failed', 'invoke failure must show Refresh failed');
-    assert.notStrictEqual(els.liveStatus.textContent, 'Refresh already in progress...');
-    els.optLive.onchange({ target: { checked: false } });
-  }
-  {
-    const { els, pendingFetches } = bootLive(true);
-    pendingFetches.shift()(0);
-    await flush();
-    assert.strictEqual(els.liveStatus.textContent, 'Refresh already in progress...', 'gen === 0 must keep already-in-progress status');
-    els.optLive.onchange({ target: { checked: false } });
-  }
-  {
-    const { els } = bootWithSeed({
+    const { els, pendingFetches, timeouts } = bootWithSeed({
       settings: { demo: false, unofficial: false, capsule: true, live: true, pinned: false },
       providers: {
         codex: { remaining: 80, resetAt: null, mode: 'live', prevMode: 'manual', samples: [], sampleResetAt: null, detail: '', liveError: '' },
       },
-    }, null, { fetchQuota: () => Promise.reject(new Error('ipc down')) });
+    }, null, { captureTimeouts: true });
+    pendingFetches.shift()(null);
+    await flush();
+    assert.strictEqual(els.liveStatus.textContent, 'Refresh failed', 'invoke failure must show Refresh failed');
+    assert.notStrictEqual(els.liveStatus.textContent, 'Refresh already in progress...');
+    assert.strictEqual(els.refreshLive.disabled, false, 'invoke failure must re-enable Refresh immediately');
+    const timeout = timeouts.find((x) => x.ms === 50000);
+    assert.ok(timeout, 'fetchLive must arm the 50s timeout');
+    assert.strictEqual(timeout.cleared, true, 'invoke failure must clear liveTimeout so it cannot overwrite Refresh failed');
+    els.optLive.onchange({ target: { checked: false } });
+  }
+  {
+    const { els, pendingFetches, timeouts } = bootWithSeed({
+      settings: { demo: false, unofficial: false, capsule: true, live: true, pinned: false },
+      providers: {
+        codex: { remaining: 80, resetAt: null, mode: 'live', prevMode: 'manual', samples: [], sampleResetAt: null, detail: '', liveError: '' },
+      },
+    }, null, { captureTimeouts: true });
+    pendingFetches.shift()(0);
+    await flush();
+    assert.strictEqual(els.liveStatus.textContent, 'Refresh already in progress...', 'gen === 0 must keep already-in-progress status');
+    assert.strictEqual(els.refreshLive.disabled, true, 'gen === 0 must leave Refresh disabled');
+    const timeout = timeouts.find((x) => x.ms === 50000);
+    assert.ok(timeout && !timeout.cleared, 'gen === 0 must leave liveTimeout armed');
+    els.optLive.onchange({ target: { checked: false } });
+  }
+  {
+    const { els, timeouts } = bootWithSeed({
+      settings: { demo: false, unofficial: false, capsule: true, live: true, pinned: false },
+      providers: {
+        codex: { remaining: 80, resetAt: null, mode: 'live', prevMode: 'manual', samples: [], sampleResetAt: null, detail: '', liveError: '' },
+      },
+    }, null, { captureTimeouts: true, fetchQuota: () => Promise.reject(new Error('ipc down')) });
     await flush();
     assert.strictEqual(els.liveStatus.textContent, 'Refresh failed', 'rejected invoke must show Refresh failed');
+    assert.strictEqual(els.refreshLive.disabled, false, 'rejected invoke must re-enable Refresh immediately');
+    const timeout = timeouts.find((x) => x.ms === 50000);
+    assert.ok(timeout && timeout.cleared, 'rejected invoke must clear liveTimeout so it cannot overwrite Refresh failed');
     els.optLive.onchange({ target: { checked: false } });
   }
 

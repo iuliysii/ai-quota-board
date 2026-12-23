@@ -469,9 +469,15 @@ function fetchLive() {
     if (gen > 0) {
       clearTimeout(liveRetry);
       liveRetry = null;
-    } else if (liveFetching) {
-      // gen === 0: backend already fetching. invoke() maps failures to null.
-      $('liveStatus').textContent = gen === 0 ? 'Refresh already in progress...' : 'Refresh failed';
+    } else if (gen === 0) {
+      // Backend already fetching: keep liveFetching/liveTimeout armed.
+      if (liveFetching) $('liveStatus').textContent = 'Refresh already in progress...';
+    } else {
+      // invoke() maps failures to null; no backend fetch started.
+      clearTimeout(liveTimeout);
+      liveFetching = false;
+      $('refreshLive').disabled = !state.settings.live;
+      $('liveStatus').textContent = 'Refresh failed';
     }
   });
 }
