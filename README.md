@@ -18,10 +18,11 @@ Grab the NSIS installer or portable exe from [Releases](../../releases) (built b
 - **Demo mode**: simulated data out of the box, so you can see the UI before calibrating anything.
 - **Live quota (opt-in, off by default)**: enable in Settings to show real numbers — Gemini + Claude/GPT pools from the official `agy usage` CLI, Codex from its local session log `rate_limits`. Refreshes every 5 minutes. The app itself makes no network requests; `agy` talks to Google in your own signed-in session. Launch with `--live` to enable for that session only (it is not persisted; the Settings toggle is). Turning Live off restores each card's previous data source and cancels any in-flight `agy` run. If `agy` is installed somewhere unusual, point `QB_AGY` at its full path; known absolute install paths are tried before the bare `agy` name on PATH.
 - **Manual calibration**: enter remaining percent + reset time per provider; stored locally, burn-rate ETA improves as samples accumulate.
+- **Tray toggles**: **Start at login** is opt-in and **off by default** (never enabled on install or launch). **Notifications** default **on** and are stored in a local `prefs.json` next to the hook token. Waiting-for-approval alerts fire only when a task *enters* `waiting_approval`. Low-quota alerts (`<= 20%`) fire from completed live fetches when a provider drops through that threshold, at most once per provider per 60 minutes, and not on the first reading after launch. Notification text is a fixed template with control characters stripped.
 
 ## Privacy & risk model (read this)
 
-- **Zero telemetry, no account, no provider key/token collection, no cookie extraction.** Data stays on your device.
+- **Zero telemetry, no account, no provider key/token collection, no cookie extraction.** Data stays on your device. Autostart and notifications are local OS features only; the app still makes no network requests of its own.
 - Live quota is **opt-in and off by default**. When enabled, the only outbound traffic is the official Antigravity CLI (`agy usage`) running locally in your signed-in session; Codex numbers come from read-only local session logs. No unofficial private endpoints are used — they can break anytime and may violate provider ToS.
 - We will never add browser-cookie extraction: it is a security red line and gets open-source binaries flagged as infostealers by antivirus software.
 - See [docs/PROVIDERS_AND_RISKS.md](docs/PROVIDERS_AND_RISKS.md) for per-provider data-source feasibility and risk levels.
