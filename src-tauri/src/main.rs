@@ -11,15 +11,18 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, WebviewWindow, WindowEvent};
+use tauri_plugin_autostart::ManagerExt as AutostartExt;
+use tauri_plugin_notification::NotificationExt;
 
 const APP_TAG: &str = "ai-quota-board";
 const HOOK_PORT: u16 = 47831;
@@ -140,6 +143,200 @@ fn hook_token_file_path() -> Option<PathBuf> {
     }
     let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).ok()?;
     Some(Path::new(&home).join(".ai-quota-board").join("hook-token.txt"))
+}
+
+fn app_data_dir() -> Option<PathBuf> {
+    hook_token_file_path().and_then(|p| p.parent().map(Path::to_path_buf))
+}
+
+fn prefs_path() -> Option<PathBuf> {
+    app_data_dir().map(|d| d.join("prefs.json"))
+}
+
+const LOW_QUOTA_PCT: f64 = 20.0;
+const LOW_QUOTA_COOLDOWN_MS: u64 = 60 * 60 * 1000;
+const NOTIFY_TEXT_MAX: usize = 80;
+
+/// Local tray prefs. Notifications default ON; missing or corrupt files keep that default.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+struct Prefs {
+    #[serde(default = "default_notifications_enabled")]
+    notifications: bool,
+}
+
+fn default_notifications_enabled() -> bool {
+    true
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Self { notifications: true }
+    }
+}
+
+fn parse_prefs(raw: &str) -> Prefs {
+    serde_json::from_str::<Prefs>(raw).unwrap_or_default()
+}
+
+fn load_prefs() -> Prefs {
+    prefs_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|s| parse_prefs(&s))
+        .unwrap_or_default()
+}
+
+fn save_prefs(prefs: &Prefs) -> bool {
+    let Some(path) = prefs_path() else { return false };
+    let Some(parent) = path.parent() else { return false };
+    if std::fs::create_dir_all(parent).is_err() {
+        return false;
+    }
+    let Ok(body) = serde_json::to_string_pretty(prefs) else { return false };
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, body).is_ok() && std::fs::rename(&tmp, path).is_ok()
+}
+
+fn notify_clip(s: &str, max: usize) -> String {
+    let clipped: String = s.chars().filter(|c| !c.is_control()).take(max).collect();
+    let clipped = clipped.trim();
+    if clipped.is_empty() { "Untitled".into() } else { clipped.into() }
+}
+
+fn provider_label(id: &str) -> &'static str {
+    match id {
+        "gemini" => "Gemini",
+        "antigravity" => "Antigravity",
+        "claude" => "Claude",
+        "codex" => "Codex",
+        _ => "Provider",
+    }
+}
+
+fn task_notify_key(source: &str, title: &str) -> String {
+    format!("{source}\0{title}")
+}
+
+/// Edge-trigger: notify only when a task enters waiting_approval, not on repeats.
+fn should_notify_waiting(prev_status: Option<&str>, status: &str) -> bool {
+    status == "waiting_approval" && prev_status != Some("waiting_approval")
+}
+
+/// Low-quota notify: skip the first observation, fire only on a drop through
+/// 20%, and at most once per provider per cooldown window.
+fn should_notify_low_quota(prev: Option<f64>, remaining: f64, last_notify_ms: Option<u64>, now: u64) -> bool {
+    if !remaining.is_finite() || remaining > LOW_QUOTA_PCT {
+        return false;
+    }
+    let Some(prev) = prev.filter(|p| p.is_finite()) else {
+        return false;
+    };
+    if prev <= LOW_QUOTA_PCT {
+        return false;
+    }
+    match last_notify_ms {
+        Some(t) if now.saturating_sub(t) < LOW_QUOTA_COOLDOWN_MS => false,
+        _ => true,
+    }
+}
+
+struct NotifyRuntime {
+    prefs: Prefs,
+    waiting: HashMap<String, String>,
+    quota_prev: HashMap<String, f64>,
+    quota_last_notify: HashMap<String, u64>,
+}
+
+impl NotifyRuntime {
+    fn load() -> Self {
+        Self {
+            prefs: load_prefs(),
+            waiting: HashMap::new(),
+            quota_prev: HashMap::new(),
+            quota_last_notify: HashMap::new(),
+        }
+    }
+}
+
+static NOTIFY: OnceLock<Mutex<NotifyRuntime>> = OnceLock::new();
+
+fn notify_runtime() -> &'static Mutex<NotifyRuntime> {
+    NOTIFY.get_or_init(|| Mutex::new(NotifyRuntime::load()))
+}
+
+fn notifications_enabled() -> bool {
+    notify_runtime()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .prefs
+        .notifications
+}
+
+fn set_notifications_enabled(on: bool) -> bool {
+    let mut st = notify_runtime().lock().unwrap_or_else(|e| e.into_inner());
+    st.prefs.notifications = on;
+    save_prefs(&st.prefs);
+    st.prefs.notifications
+}
+
+fn show_notification(app: &AppHandle, title: &str, body: &str) {
+    let title = notify_clip(title, NOTIFY_TEXT_MAX);
+    let body = notify_clip(body, 160);
+    let _ = app.notification().builder().title(title).body(body).show();
+}
+
+fn maybe_notify_waiting(app: &AppHandle, task: &Task) {
+    let key = task_notify_key(&task.source, &task.title);
+    let fire = {
+        let mut st = notify_runtime().lock().unwrap_or_else(|e| e.into_inner());
+        let prev = st.waiting.get(&key).cloned();
+        let fire = st.prefs.notifications && should_notify_waiting(prev.as_deref(), &task.status);
+        st.waiting.insert(key, task.status.clone());
+        fire
+    };
+    if fire {
+        let body = format!("{}: {}", notify_clip(&task.source, 32), notify_clip(&task.title, 120));
+        show_notification(app, "Waiting for approval", &body);
+    }
+}
+
+fn maybe_notify_low_quota(app: &AppHandle, provider: &str, remaining: f64) {
+    if !PROVIDERS.contains(&provider) {
+        return;
+    }
+    let fire = {
+        let mut st = notify_runtime().lock().unwrap_or_else(|e| e.into_inner());
+        let prev = st.quota_prev.get(provider).copied();
+        let last = st.quota_last_notify.get(provider).copied();
+        let fire = st.prefs.notifications && should_notify_low_quota(prev, remaining, last, now_ms());
+        if remaining.is_finite() {
+            st.quota_prev.insert(provider.to_string(), remaining);
+        }
+        if fire {
+            st.quota_last_notify.insert(provider.to_string(), now_ms());
+        }
+        fire
+    };
+    if fire {
+        let body = format!("{} is at {:.0}% remaining", provider_label(provider), remaining.clamp(0.0, 100.0));
+        show_notification(app, "Low quota", &body);
+    }
+}
+
+fn autostart_enabled(app: &AppHandle) -> bool {
+    app.autolaunch().is_enabled().unwrap_or(false)
+}
+
+fn toggle_autostart(app: &AppHandle) -> bool {
+    let currently = autostart_enabled(app);
+    let result = if currently {
+        app.autolaunch().disable()
+    } else {
+        app.autolaunch().enable()
+    };
+    if let Err(e) = result {
+        eprintln!("autostart toggle failed: {e}");
+    }
+    autostart_enabled(app)
 }
 
 const MIN_HOOK_TOKEN_LEN: usize = 16;
@@ -473,6 +670,7 @@ fn route(method: &str, path: &str, query: &str, token: Option<&str>, body: &[u8]
             let Some(task) = t.sanitize() else {
                 return bad("status must be running, completed or waiting_approval");
             };
+            maybe_notify_waiting(app, &task);
             let _ = app.emit("task-update", &task);
             ok()
         }
@@ -1519,6 +1717,11 @@ fn fetch_quota(app: AppHandle) -> u64 {
                 }
             }
         }
+        for id in PROVIDERS {
+            if let Some(remaining) = providers.get(id).and_then(|q| q.get("remaining")).and_then(|v| v.as_f64()) {
+                maybe_notify_low_quota(&app, id, remaining);
+            }
+        }
         let _ = app.emit(
             "live-quota",
             serde_json::json!({
@@ -1625,6 +1828,11 @@ fn main() {
     };
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            None,
+        ))
+        .plugin(tauri_plugin_notification::init())
         .invoke_handler(tauri::generate_handler![hook_status, show_capsule, hide_capsule, show_main, hide_main, set_pinned, fetch_quota, cancel_fetch, launch_flags])
         .setup(move |app| {
             if let Some(listener) = listener {
@@ -1633,21 +1841,52 @@ fn main() {
                 std::thread::spawn(move || serve(listener, handle));
             }
 
+            // Load prefs once at startup so the tray checkmark matches disk.
+            let _ = notify_runtime();
+
             // Tray
             let show_i = MenuItem::with_id(app, "show", "Show Board", true, None::<&str>)?;
             let cap_i = MenuItem::with_id(app, "capsule", "Show Capsule", true, None::<&str>)?;
             let sep = PredefinedMenuItem::separator(app)?;
+            let autostart_i = CheckMenuItem::with_id(
+                app,
+                "autostart",
+                "Start at login",
+                true,
+                autostart_enabled(app.handle()),
+                None::<&str>,
+            )?;
+            let notify_i = CheckMenuItem::with_id(
+                app,
+                "notifications",
+                "Notifications",
+                true,
+                notifications_enabled(),
+                None::<&str>,
+            )?;
+            let sep2 = PredefinedMenuItem::separator(app)?;
             let quit_i = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show_i, &cap_i, &sep, &quit_i])?;
+            let menu = Menu::with_items(app, &[&show_i, &cap_i, &sep, &autostart_i, &notify_i, &sep2, &quit_i])?;
+            let autostart_item = autostart_i.clone();
+            let notify_item = notify_i.clone();
             let icon = app.default_window_icon().cloned().ok_or("missing app icon (src-tauri/icons/icon.ico)")?;
             TrayIconBuilder::with_id("main")
                 .icon(icon)
                 .tooltip("AI Quota Board")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
-                .on_menu_event(|app, e| match e.id.as_ref() {
+                .on_menu_event(move |app, e| match e.id.as_ref() {
                     "show" => show_main_at(app, None),
                     "capsule" => show_capsule_window(app),
+                    "autostart" => {
+                        let enabled = toggle_autostart(app);
+                        let _ = autostart_item.set_checked(enabled);
+                    }
+                    "notifications" => {
+                        let next = !notifications_enabled();
+                        let saved = set_notifications_enabled(next);
+                        let _ = notify_item.set_checked(saved);
+                    }
                     "quit" => {
                         cancel_fetch_now();
                         cleanup_hook_token();
@@ -1893,6 +2132,57 @@ mod tests {
             classify_env_hook_token(Some("  0123456789abcdef  ")),
             EnvHookToken::Valid("0123456789abcdef".to_string())
         );
+    }
+
+    #[test]
+    fn prefs_default_on_and_corrupt_fallback() {
+        assert!(parse_prefs("").notifications);
+        assert!(parse_prefs("not-json").notifications);
+        assert!(parse_prefs("{}").notifications);
+        assert!(parse_prefs(r#"{"notifications":true}"#).notifications);
+        assert!(!parse_prefs(r#"{"notifications":false}"#).notifications);
+        let encoded = serde_json::to_string(&Prefs { notifications: false }).unwrap();
+        assert_eq!(parse_prefs(&encoded), Prefs { notifications: false });
+        assert_eq!(Prefs::default(), Prefs { notifications: true });
+    }
+
+    #[test]
+    fn waiting_approval_is_edge_triggered() {
+        assert!(should_notify_waiting(None, "waiting_approval"));
+        assert!(should_notify_waiting(Some("running"), "waiting_approval"));
+        assert!(!should_notify_waiting(Some("waiting_approval"), "waiting_approval"));
+        assert!(!should_notify_waiting(Some("waiting_approval"), "running"));
+        assert!(!should_notify_waiting(None, "running"));
+        assert_eq!(task_notify_key("claude", "Review PR"), "claude\0Review PR");
+    }
+
+    #[test]
+    fn low_quota_threshold_first_launch_and_cooldown() {
+        let now = 1_000_000;
+        // First observation only records a baseline, even if already low.
+        assert!(!should_notify_low_quota(None, 12.0, None, now));
+        assert!(!should_notify_low_quota(None, 80.0, None, now));
+        // Crossing from above 20% to <= 20% notifies.
+        assert!(should_notify_low_quota(Some(21.0), 20.0, None, now));
+        assert!(should_notify_low_quota(Some(50.0), 8.0, None, now));
+        // Staying low does not retrigger.
+        assert!(!should_notify_low_quota(Some(18.0), 10.0, Some(now), now + 1));
+        // Recovery above 20% is silent; a later drop is eligible again.
+        assert!(!should_notify_low_quota(Some(10.0), 40.0, Some(now), now + 1));
+        // Cooldown: a second drop within 60 minutes is suppressed.
+        assert!(!should_notify_low_quota(Some(40.0), 15.0, Some(now), now + 30 * 60 * 1000));
+        // After the cooldown window, a fresh drop notifies again.
+        assert!(should_notify_low_quota(Some(40.0), 15.0, Some(now), now + LOW_QUOTA_COOLDOWN_MS));
+        assert!(!should_notify_low_quota(Some(40.0), f64::NAN, None, now));
+    }
+
+    #[test]
+    fn notify_clip_strips_controls_and_truncates() {
+        assert_eq!(notify_clip("  hello\nworld\t  ", 80), "helloworld");
+        assert_eq!(notify_clip("abcdef", 3), "abc");
+        assert_eq!(notify_clip("\n\t", 10), "Untitled");
+        assert_eq!(provider_label("gemini"), "Gemini");
+        assert_eq!(provider_label("nope"), "Provider");
     }
 
     #[test]
