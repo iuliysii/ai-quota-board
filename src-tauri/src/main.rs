@@ -941,6 +941,23 @@ struct CmdOut {
     stderr: String,
 }
 
+/// Absolute path to Windows `taskkill.exe`. A bare `taskkill` would search
+/// PATH and could run a planted binary; SystemRoot is preferred, with
+/// `C:\Windows` when the env var is unset or empty.
+fn taskkill_exe_from(system_root: Option<&str>) -> String {
+    let root = system_root
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(r"C:\Windows")
+        .trim_end_matches(['\\', '/']);
+    format!(r"{root}\System32\taskkill.exe")
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn taskkill_exe() -> String {
+    taskkill_exe_from(std::env::var("SystemRoot").ok().as_deref())
+}
+
 /// Kills a process tree by PID. taskkill itself gets a hard 3s budget so a
 /// hung taskkill cannot wedge the fetch thread (or app shutdown) forever.
 fn kill_pid_tree(pid: u32) {
@@ -948,7 +965,7 @@ fn kill_pid_tree(pid: u32) {
     {
         use std::os::windows::process::CommandExt;
         use std::process::Stdio;
-        if let Ok(mut tk) = std::process::Command::new("taskkill")
+        if let Ok(mut tk) = std::process::Command::new(taskkill_exe())
             .args(["/F", "/T", "/PID", &pid.to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1285,11 +1302,11 @@ fn agy_cards(text: &str) -> (serde_json::Map<String, serde_json::Value>, serde_j
         binding(get("gemini", "5h"), get("gemini", "weekly")).map(|(r, o)| live_card("Gemini", r, &o, "agy usage", false)),
         "no Gemini Models rows in `agy usage` output",
     );
-    // Antigravity card: Claude/GPT pool 5h ring (falls back to weekly).
-    let ag = get("claude_gpt", "5h").map(|r| (r, get("claude_gpt", "weekly"))).or_else(|| get("claude_gpt", "weekly").map(|r| (r, None)));
+    // Antigravity card: whichever Claude/GPT window is lower is the real limit.
     put(
         "antigravity",
-        ag.map(|(r, o)| live_card("Claude/GPT", r, &o.into_iter().collect::<Vec<_>>(), "agy usage", false)),
+        binding(get("claude_gpt", "5h"), get("claude_gpt", "weekly"))
+            .map(|(r, o)| live_card("Claude/GPT", r, &o, "agy usage", false)),
         "no Claude/GPT rows in `agy usage` output",
     );
     // Claude card: Claude/GPT weekly ring (native Claude Code has no local quota file;
@@ -1433,6 +1450,25 @@ impl Drop for FetchGuard {
     }
 }
 
+/// Claims the fetch slot. Returns false if a fetch is already running.
+///
+/// Ordering invariant: clear a leftover `CANCEL_FETCH` *before* claiming
+/// `FETCHING`. Once `FETCHING` is true, `cancel_fetch` may store true at any
+/// moment; a `store(false)` after the claim would wipe that cancel. The
+/// `FETCHING` load plus `compare_exchange` (instead of `swap`) means a
+/// concurrent `fetch_quota` that does not start a new fetch returns false
+/// without clearing `CANCEL_FETCH` of the in-flight fetch.
+fn try_begin_fetch() -> bool {
+    // agy can be slow; never stack overlapping refreshes.
+    if FETCHING.load(Ordering::SeqCst) {
+        return false;
+    }
+    CANCEL_FETCH.store(false, Ordering::SeqCst);
+    FETCHING
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+}
+
 #[tauri::command]
 fn cancel_fetch() {
     cancel_fetch_now();
@@ -1442,11 +1478,9 @@ fn cancel_fetch() {
 /// running. The frontend ignores live-quota events from older generations.
 #[tauri::command]
 fn fetch_quota(app: AppHandle) -> u64 {
-    // agy can be slow; never stack overlapping refreshes.
-    if FETCHING.swap(true, Ordering::SeqCst) {
+    if !try_begin_fetch() {
         return 0;
     }
-    CANCEL_FETCH.store(false, Ordering::SeqCst);
     let gen = FETCH_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     std::thread::spawn(move || {
         let _guard = FetchGuard;
@@ -1691,7 +1725,7 @@ mod tests {
         assert!(e.is_empty(), "{e:?}");
         assert_eq!(p["gemini"]["remaining"], 81.0); // weekly is the binding limit
         assert!(p["gemini"]["resetAtMs"].is_u64());
-        assert_eq!(p["antigravity"]["remaining"], 60.5);
+        assert_eq!(p["antigravity"]["remaining"], 30.0); // weekly 30% binds over 5h 60.5%
         assert_eq!(p["claude"]["remaining"], 30.0);
         let (p, e) = agy_cards("nothing useful");
         assert!(p.is_empty() && e.len() == 3);
@@ -1859,5 +1893,65 @@ mod tests {
             classify_env_hook_token(Some("  0123456789abcdef  ")),
             EnvHookToken::Valid("0123456789abcdef".to_string())
         );
+    }
+
+    #[test]
+    fn antigravity_binds_to_tighter_weekly_window() {
+        // 5h still has 80% left, but weekly is down to 10%: the ring must
+        // follow the tighter window, matching the Gemini card.
+        let text = "Claude and GPT Models\tFive Hour Limit Remaining\t80%\t2026-12-09T03:00:00Z\n\
+                    Claude and GPT Models\tWeekly Limit Remaining\t10%\t2026-12-12T23:53:58Z\n";
+        let (p, e) = agy_cards(text);
+        assert!(e.get("antigravity").is_none(), "{e:?}");
+        assert_eq!(p["antigravity"]["remaining"], 10.0);
+        let detail = p["antigravity"]["detail"].as_str().unwrap_or("");
+        assert!(detail.contains("weekly"), "{detail}");
+        assert!(detail.contains("5h 80% left"), "{detail}");
+        assert_eq!(p["claude"]["remaining"], 10.0);
+    }
+
+    #[test]
+    fn taskkill_exe_uses_systemroot_or_windows_fallback() {
+        assert_eq!(
+            taskkill_exe_from(Some(r"C:\Windows")),
+            r"C:\Windows\System32\taskkill.exe"
+        );
+        assert_eq!(
+            taskkill_exe_from(Some(r"D:\WinRoot\")),
+            r"D:\WinRoot\System32\taskkill.exe"
+        );
+        assert_eq!(
+            taskkill_exe_from(Some("")),
+            r"C:\Windows\System32\taskkill.exe"
+        );
+        assert_eq!(
+            taskkill_exe_from(Some("   ")),
+            r"C:\Windows\System32\taskkill.exe"
+        );
+        assert_eq!(taskkill_exe_from(None), r"C:\Windows\System32\taskkill.exe");
+    }
+
+    #[test]
+    fn try_begin_fetch_clears_cancel_before_claim_and_preserves_inflight_cancel() {
+        FETCHING.store(false, Ordering::SeqCst);
+        CANCEL_FETCH.store(true, Ordering::SeqCst);
+        assert!(try_begin_fetch(), "idle slot must be claimed");
+        assert!(FETCHING.load(Ordering::SeqCst));
+        assert!(
+            !CANCEL_FETCH.load(Ordering::SeqCst),
+            "leftover cancel from the previous fetch must be cleared before the new fetch runs"
+        );
+
+        // Concurrent cancel after the claim must stay visible: a second
+        // fetch_quota must not wipe it by returning 0.
+        CANCEL_FETCH.store(true, Ordering::SeqCst);
+        assert!(!try_begin_fetch(), "overlapping fetch must return busy");
+        assert!(
+            CANCEL_FETCH.load(Ordering::SeqCst),
+            "busy fetch_quota must not clear an in-flight cancel"
+        );
+
+        FETCHING.store(false, Ordering::SeqCst);
+        CANCEL_FETCH.store(false, Ordering::SeqCst);
     }
 }
