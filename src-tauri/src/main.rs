@@ -47,6 +47,10 @@ static AGY_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new
 static RATE_WINDOW_START: AtomicU64 = AtomicU64::new(0);
 static RATE_COUNT: AtomicUsize = AtomicUsize::new(0);
 static HOOK_TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static APP: OnceLock<AppHandle> = OnceLock::new();
+static PENDING_SHOW: AtomicBool = AtomicBool::new(false);
+static INSTANCE_LOCK: OnceLock<std::fs::File> = OnceLock::new();
+static FETCH_LOCK: Mutex<()> = Mutex::new(());
 /// Where hooks can read the token from. FileWriteFailed and the EnvTooShort*
 /// variants must stay distinct from EnvVar and File: collapsing them made the
 /// UI misreport the active token source while hooks got 401.
@@ -147,6 +151,57 @@ fn hook_token_file_path() -> Option<PathBuf> {
 
 fn app_data_dir() -> Option<PathBuf> {
     hook_token_file_path().and_then(|p| p.parent().map(Path::to_path_buf))
+}
+
+fn instance_lock_path() -> PathBuf {
+    app_data_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("instance.lock")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InstanceLock {
+    HeldByOther,
+    Unavailable,
+}
+
+/// Exclusive process lock so a second launch cannot bind, rewrite the hook
+/// token, or start a second tray while the first instance is still coming up.
+fn open_instance_lock(path: &Path) -> Result<std::fs::File, InstanceLock> {
+    if let Some(parent) = path.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
+            return Err(InstanceLock::Unavailable);
+        }
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map_err(|_| InstanceLock::Unavailable)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(InstanceLock::HeldByOther),
+        Err(std::fs::TryLockError::Error(_)) => Err(InstanceLock::Unavailable),
+    }
+}
+
+fn current_app() -> Option<AppHandle> {
+    APP.get().cloned()
+}
+
+fn wait_for_app(budget: Duration) -> Option<AppHandle> {
+    let start = Instant::now();
+    loop {
+        if let Some(app) = current_app() {
+            return Some(app);
+        }
+        if start.elapsed() >= budget {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
 }
 
 fn prefs_path() -> Option<PathBuf> {
@@ -675,6 +730,7 @@ fn respond(s: &mut TcpStream, code: u16, body: &str) -> std::io::Result<()> {
         411 => "Length Required",
         413 => "Payload Too Large",
         429 => "Too Many Requests",
+        503 => "Service Unavailable",
         _ => "Error",
     };
     write!(
@@ -685,7 +741,7 @@ fn respond(s: &mut TcpStream, code: u16, body: &str) -> std::io::Result<()> {
     s.flush()
 }
 
-fn route(method: &str, path: &str, query: &str, token: Option<&str>, body: &[u8], app: &AppHandle) -> (u16, String) {
+fn route(method: &str, path: &str, query: &str, token: Option<&str>, body: &[u8], app: Option<&AppHandle>) -> (u16, String) {
     let bad = |m: &str| (400, format!(r#"{{"error":"{m}"}}"#));
     let ok = || (200, r#"{"ok":true}"#.to_string());
     // Every POST requires the per-launch hook token. GET /health stays open so
@@ -721,6 +777,9 @@ fn route(method: &str, path: &str, query: &str, token: Option<&str>, body: &[u8]
             let Some(task) = t.sanitize() else {
                 return bad("status must be running, completed or waiting_approval");
             };
+            let Some(app) = app else {
+                return (503, r#"{"error":"app is still starting"}"#.into());
+            };
             maybe_notify_waiting(app, &task);
             let _ = app.emit("task-update", &task);
             ok()
@@ -733,6 +792,9 @@ fn route(method: &str, path: &str, query: &str, token: Option<&str>, body: &[u8]
             if !PROVIDERS.contains(&provider.as_str()) || !q.remaining.is_finite() {
                 return bad("provider must be gemini, antigravity, claude or codex; remaining must be a number");
             }
+            let Some(app) = app else {
+                return (503, r#"{"error":"app is still starting"}"#.into());
+            };
             let reset_at = q.reset_at.as_ref().and_then(normalize_reset);
             let out = Quota { provider, remaining: q.remaining.clamp(0.0, 100.0), reset_at, ts: now_ms() };
             let _ = app.emit("quota-update", &out);
@@ -740,7 +802,11 @@ fn route(method: &str, path: &str, query: &str, token: Option<&str>, body: &[u8]
         }
         // Used by a second app instance to surface the running one (single instance).
         ("POST", "/show") => {
-            show_main_at(app, None);
+            if let Some(app) = app {
+                show_main_at(app, None);
+            } else {
+                PENDING_SHOW.store(true, Ordering::SeqCst);
+            }
             ok()
         }
         (_, "/health" | "/task" | "/quota" | "/show") => (405, r#"{"error":"method not allowed"}"#.into()),
@@ -879,7 +945,7 @@ fn parse_http_headers(head: &str) -> ParsedHeaders<'_> {
     }
 }
 
-fn handle_conn(mut s: TcpStream, app: &AppHandle) -> std::io::Result<()> {
+fn handle_conn(mut s: TcpStream) -> std::io::Result<()> {
     use std::io::ErrorKind;
     let started = Instant::now();
     s.set_read_timeout(Some(Duration::from_secs(2)))?;
@@ -946,7 +1012,15 @@ fn handle_conn(mut s: TcpStream, app: &AppHandle) -> std::io::Result<()> {
         };
         body.extend_from_slice(&chunk[..n]);
     }
-    let (code, msg) = route(h.method, h.path, h.query, h.token, &body, app);
+    // Health can be answered as soon as the token exists. /show during setup
+    // records PENDING_SHOW instead of waiting, so a second instance is not
+    // blocked for the whole connection deadline. Other POSTs wait briefly.
+    let app = if h.method == "POST" && h.path != "/show" {
+        wait_for_app(CONN_DEADLINE.saturating_sub(started.elapsed()))
+    } else {
+        current_app()
+    };
+    let (code, msg) = route(h.method, h.path, h.query, h.token, &body, app.as_ref());
     respond(&mut s, code, &msg)
 }
 
@@ -957,7 +1031,7 @@ impl Drop for ConnGuard {
     }
 }
 
-fn serve(listener: TcpListener, app: AppHandle) {
+fn serve(listener: TcpListener) {
     for stream in listener.incoming() {
         let stream = match stream {
             Ok(s) => s,
@@ -974,10 +1048,9 @@ fn serve(listener: TcpListener, app: AppHandle) {
             continue;
         }
         let guard = ConnGuard;
-        let app = app.clone();
         let _ = std::thread::Builder::new().name("hook-conn".into()).spawn(move || {
             let _guard = guard;
-            let _ = handle_conn(stream, &app);
+            let _ = handle_conn(stream);
         });
     }
 }
@@ -1008,6 +1081,21 @@ fn show_verified_peer() -> bool {
         return false;
     }
     hook_client("POST", "/show", Some(&token)).is_some_and(|r| r.contains(" 200 "))
+}
+
+/// Retry the challenge while the first instance is still writing its token or
+/// starting the accept loop. A single attempt used to miss that window and let
+/// the second process continue into Tauri.
+fn wait_for_verified_peer(attempts: u32, delay: Duration) -> bool {
+    for i in 0..attempts {
+        if show_verified_peer() {
+            return true;
+        }
+        if i + 1 < attempts {
+            std::thread::sleep(delay);
+        }
+    }
+    false
 }
 
 // ---------- Window helpers ----------
@@ -1248,8 +1336,11 @@ fn kill_process_tree(child: &mut std::process::Child) {
 
 /// Cancels an in-flight quota fetch: flags the worker and kills the agy tree.
 fn cancel_fetch_now() {
-    CANCEL_FETCH.store(true, Ordering::SeqCst);
-    let pid = AGY_PID.load(Ordering::SeqCst);
+    let pid = {
+        let _guard = FETCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        CANCEL_FETCH.store(true, Ordering::SeqCst);
+        AGY_PID.load(Ordering::SeqCst)
+    };
     if pid != 0 {
         kill_pid_tree(pid);
     }
@@ -1326,14 +1417,36 @@ fn strip_ansi(s: &str) -> String {
     out
 }
 
+/// True for Windows drive paths (`C:\...` / `C:/...`), UNC, and Unix home paths.
+/// Drive letter and `Users`/`Home` matching is case-insensitive so
+/// `c:/users/name/...` is redacted the same way as `C:\Users\name\...`.
+fn looks_like_fs_path(token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    let lower = token.to_ascii_lowercase();
+    if lower.starts_with('/') || token.starts_with("\\\\") || lower.starts_with("//") {
+        return true;
+    }
+    let b = token.as_bytes();
+    if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/') {
+        return true;
+    }
+    lower.contains("/home/")
+        || lower.contains("/users/")
+        || lower.contains("\\home\\")
+        || lower.contains("\\users\\")
+        || lower.contains("/users\\")
+        || lower.contains("\\users/")
+}
+
 /// Replaces path-looking tokens with <path> so error text that gets shown and
 /// persisted in localStorage never carries the user's directory layout.
 fn redact_paths(line: &str) -> String {
     line.split_whitespace()
         .map(|tok| {
             let t = tok.trim_matches(|c| matches!(c, '"' | '\'' | '(' | ')' | ','));
-            let looks_path = t.contains(":\\") || t.starts_with('/') || t.starts_with("\\\\") || t.contains("/home/") || t.contains("/Users/");
-            if looks_path { "<path>" } else { tok }
+            if looks_like_fs_path(t) { "<path>" } else { tok }
         })
         .collect::<Vec<_>>()
         .join(" ")
@@ -1442,11 +1555,59 @@ fn split_cols(line: &str) -> Vec<String> {
     raw.into_iter().map(str::trim).filter(|c| !c.is_empty()).map(String::from).collect()
 }
 
+fn is_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+}
+
+/// Substring match that requires non-alphanumeric boundaries, so `5h` does not
+/// hit `15h` / `5hr` and `7 day` does not hit `17 day`.
+fn has_bounded_token(hay: &str, needle: &str) -> bool {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return false;
+    }
+    let h = hay.as_bytes();
+    let n = needle.as_bytes();
+    let mut i = 0;
+    while i + n.len() <= h.len() {
+        if h[i..i + n.len()] == *n {
+            let before_ok = i == 0 || !is_token_byte(h[i - 1]);
+            let after = i + n.len();
+            let after_ok = after == h.len() || !is_token_byte(h[after]);
+            if before_ok && after_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 fn window_kind(label: &str) -> Option<&'static str> {
     let l = label.to_ascii_lowercase();
-    if l.contains("week") || l.contains("7 day") || l.contains("7-day") {
+    if has_bounded_token(&l, "weekly")
+        || has_bounded_token(&l, "week")
+        || has_bounded_token(&l, "7 days")
+        || has_bounded_token(&l, "7 day")
+        || has_bounded_token(&l, "7-days")
+        || has_bounded_token(&l, "7-day")
+    {
         Some("weekly")
-    } else if ["five hour", "five-hour", "5 hour", "5-hour", "5h"].iter().any(|k| l.contains(k)) {
+    } else if [
+        "five hours",
+        "five hour",
+        "five-hours",
+        "five-hour",
+        "5 hours",
+        "5 hour",
+        "5-hours",
+        "5-hour",
+        "5hrs",
+        "5hr",
+        "5h",
+    ]
+    .iter()
+    .any(|k| has_bounded_token(&l, k))
+    {
         Some("5h")
     } else {
         None
@@ -1720,21 +1881,19 @@ impl Drop for FetchGuard {
 
 /// Claims the fetch slot. Returns false if a fetch is already running.
 ///
-/// Ordering invariant: clear a leftover `CANCEL_FETCH` *before* claiming
-/// `FETCHING`. Once `FETCHING` is true, `cancel_fetch` may store true at any
-/// moment; a `store(false)` after the claim would wipe that cancel. The
-/// `FETCHING` load plus `compare_exchange` (instead of `swap`) means a
-/// concurrent `fetch_quota` that does not start a new fetch returns false
-/// without clearing `CANCEL_FETCH` of the in-flight fetch.
+/// The mutex serializes begin vs cancel so a losing overlapping `fetch_quota`
+/// cannot clear `CANCEL_FETCH` after the winner has started and the user has
+/// cancelled. Leftover cancel from the previous fetch is cleared only by the
+/// caller that actually claims the slot.
 fn try_begin_fetch() -> bool {
     // agy can be slow; never stack overlapping refreshes.
+    let _guard = FETCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if FETCHING.load(Ordering::SeqCst) {
         return false;
     }
     CANCEL_FETCH.store(false, Ordering::SeqCst);
-    FETCHING
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_ok()
+    FETCHING.store(true, Ordering::SeqCst);
+    true
 }
 
 #[tauri::command]
@@ -1883,6 +2042,23 @@ fn set_pinned(pinned: bool) {
 }
 
 fn main() {
+    // Take the instance lock before bind/token/Tauri. A second launch must exit
+    // here: previously it could lose the bind race, fail a one-shot health
+    // check (token not written yet, or accept loop not started), then continue
+    // as a second tray process with hooks disabled.
+    match open_instance_lock(&instance_lock_path()) {
+        Ok(file) => {
+            let _ = INSTANCE_LOCK.set(file);
+        }
+        Err(InstanceLock::HeldByOther) => {
+            let _ = wait_for_verified_peer(50, Duration::from_millis(100));
+            return;
+        }
+        Err(InstanceLock::Unavailable) => {
+            // Lock file could not be created; fall back to the port check.
+        }
+    }
+
     // Bind before starting Tauri: if the port is held by another AI Quota Board instance,
     // bring that one to the front and exit instead of creating a second tray icon.
     let listener = match TcpListener::bind(("127.0.0.1", HOOK_PORT)) {
@@ -1891,15 +2067,24 @@ fn main() {
             Some(l)
         }
         Err(e) => {
-            // Port held: only exit if the holder proves it owns the hook token
-            // (a random process squatting the port cannot fake the proof).
-            if show_verified_peer() {
+            // Port held: only treat it as our other instance if the holder
+            // proves it owns the hook token (a random process squatting the
+            // port cannot fake the proof). Retry while that instance starts.
+            if wait_for_verified_peer(20, Duration::from_millis(100)) {
                 return;
             }
             eprintln!("hook server disabled: {e}");
             None
         }
     };
+
+    // Accept immediately so /health and /show work during Tauri setup. Waiting
+    // until setup used to leave the listen backlog unanswered, so a second
+    // instance timed out and started its own UI.
+    if let Some(listener) = listener {
+        HOOK_OK.store(true, Ordering::Relaxed);
+        std::thread::spawn(move || serve(listener));
+    }
 
     tauri::Builder::default()
         .plugin(tauri_plugin_autostart::init(
@@ -1909,10 +2094,9 @@ fn main() {
         .plugin(tauri_plugin_notification::init())
         .invoke_handler(tauri::generate_handler![hook_status, show_capsule, hide_capsule, show_main, hide_main, set_pinned, fetch_quota, cancel_fetch, launch_flags])
         .setup(move |app| {
-            if let Some(listener) = listener {
-                HOOK_OK.store(true, Ordering::Relaxed);
-                let handle = app.handle().clone();
-                std::thread::spawn(move || serve(listener, handle));
+            let _ = APP.set(app.handle().clone());
+            if PENDING_SHOW.swap(false, Ordering::SeqCst) {
+                show_main_at(app.handle(), None);
             }
 
             // Load prefs once at startup so the tray checkmark matches disk.
@@ -2137,6 +2321,53 @@ mod tests {
         assert_eq!(cands.get(cands.len() - 2).map(String::as_str), Some("agy"));
         assert_eq!(redact_paths(r"failed at C:\Users\someone\agy.exe badly"), "failed at <path> badly");
         assert_eq!(redact_paths("see /home/someone/.codex/log"), "see <path>");
+        assert_eq!(redact_paths("failed at C:/Users/someone/agy.exe badly"), "failed at <path> badly");
+        assert_eq!(redact_paths("failed at c:/users/someone/agy.exe badly"), "failed at <path> badly");
+        assert_eq!(redact_paths(r"failed at C:\Users/someone\agy.exe badly"), "failed at <path> badly");
+        assert_eq!(redact_paths("see /Users/someone/.codex/log"), "see <path>");
+        assert_eq!(redact_paths("see /users/someone/.codex/log"), "see <path>");
+        assert_eq!(redact_paths(r"unc \\server\share\agy.exe"), "unc <path>");
+        assert!(!redact_paths("plain error without a path").contains("<path>"));
+    }
+
+    #[test]
+    fn window_kind_requires_token_boundaries() {
+        assert_eq!(window_kind("Five Hour Limit Remaining"), Some("5h"));
+        assert_eq!(window_kind("5-hour limit"), Some("5h"));
+        assert_eq!(window_kind("5h"), Some("5h"));
+        assert_eq!(window_kind("5hr remaining"), Some("5h"));
+        assert_eq!(window_kind("5hrs remaining"), Some("5h"));
+        assert_eq!(window_kind("5 hours left"), Some("5h"));
+        // Substring collisions that used to classify as 5h / weekly.
+        assert_eq!(window_kind("15h Limit Remaining"), None);
+        assert_eq!(window_kind("15hr Limit Remaining"), None);
+        assert_eq!(window_kind("25 hour Limit Remaining"), None);
+        assert_eq!(window_kind("15 hours left"), None);
+        assert_eq!(window_kind("Weekly Limit Remaining"), Some("weekly"));
+        assert_eq!(window_kind("7-day Limit Remaining"), Some("weekly"));
+        assert_eq!(window_kind("7 days left"), Some("weekly"));
+        assert_eq!(window_kind("17 day Limit Remaining"), None);
+        assert_eq!(window_kind("17-day Limit Remaining"), None);
+        let pools = parse_agy_pools("Gemini Models\t15h Limit Remaining\t40%\t2026-12-09T03:00:00Z\n");
+        assert!(pools.is_empty(), "15h must not be parsed as the 5h window: {pools:?}");
+        let pools = parse_agy_pools("Gemini Models\t5h Limit Remaining\t40%\t2026-12-09T03:00:00Z\n");
+        assert_eq!(pools[&("gemini", "5h")].remaining, 40.0);
+    }
+
+    #[test]
+    fn instance_lock_is_exclusive_across_handles() {
+        let dir = std::env::temp_dir().join(format!("aqb-lock-{}-{}", std::process::id(), now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("instance.lock");
+        let first = open_instance_lock(&path).expect("first instance acquires the lock");
+        match open_instance_lock(&path) {
+            Err(InstanceLock::HeldByOther) => {}
+            other => panic!("second handle must observe HeldByOther, got {other:?}"),
+        }
+        drop(first);
+        let again = open_instance_lock(&path).expect("lock is released when the first handle drops");
+        drop(again);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
