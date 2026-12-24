@@ -10,6 +10,7 @@
 //     -Headers @{'X-QB-Token'=$t} -Body '{"source":"claude","title":"Refactor auth","status":"waiting_approval","progress":60}'
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -707,6 +708,13 @@ fn normalize_reset(v: &serde_json::Value) -> Option<u64> {
     (ms > 31_536_000_000.0 && ms < max_ms).then_some(ms as u64)
 }
 
+/// Hook POST bodies are JSON. Windows Notepad / PowerShell 5 can prefix a UTF-8
+/// BOM when the payload is saved to a file and then posted; serde_json rejects it.
+fn parse_hook_json<T: DeserializeOwned>(body: &[u8]) -> Result<T, serde_json::Error> {
+    let body = body.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(body);
+    serde_json::from_slice(body)
+}
+
 // ---------- Hook payloads ----------
 #[derive(Deserialize)]
 struct TaskIn {
@@ -819,7 +827,7 @@ fn route(method: &str, path: &str, query: &str, token: Option<&str>, body: &[u8]
             )
         }
         ("POST", "/task") => {
-            let Ok(t) = serde_json::from_slice::<TaskIn>(body) else {
+            let Ok(t) = parse_hook_json::<TaskIn>(body) else {
                 return bad("invalid JSON, expected {source,title,status,progress}");
             };
             let Some(task) = t.sanitize() else {
@@ -833,7 +841,7 @@ fn route(method: &str, path: &str, query: &str, token: Option<&str>, body: &[u8]
             ok()
         }
         ("POST", "/quota") => {
-            let Ok(q) = serde_json::from_slice::<QuotaIn>(body) else {
+            let Ok(q) = parse_hook_json::<QuotaIn>(body) else {
                 return bad("invalid JSON, expected {provider,remaining,resetAt}");
             };
             let provider = q.provider.trim().to_ascii_lowercase();
@@ -1228,7 +1236,8 @@ fn show_capsule_window(app: &AppHandle) {
 //    user's own signed-in session. The app itself makes no network requests and
 //    never sees credentials; agy talks to Google on its own behalf.
 // 2. Codex CLI session logs ($CODEX_HOME or ~/.codex/sessions/**/*.jsonl) — read-only
-//    local files; the last `rate_limits` event carries used_percent + reset time.
+//    local files; the last account-level `rate_limits` event (`limit_id` missing or
+//    `"codex"`) carries used_percent + reset time. Per-model buckets are ignored.
 // No browser cookies, no provider key/token reading, nothing leaves the device from here.
 
 #[derive(Serialize, Clone, Debug)]
@@ -1821,6 +1830,20 @@ fn codex_window(w: &serde_json::Value, event_ms: u64, now: u64) -> Option<Win> {
     }
 }
 
+/// Older Codex logs omit `limit_id`; current account snapshots use `"codex"`.
+/// Other families (`codex_bengalfox`, `codex_other`, `premium`, …) are separate
+/// buckets and can sit at 0% used while the account window is nearly exhausted.
+fn codex_is_account_rate_limit(rl: &serde_json::Value) -> bool {
+    match rl.get("limit_id") {
+        None | Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::String(id)) => {
+            let id = id.trim();
+            id.is_empty() || id.eq_ignore_ascii_case("codex")
+        }
+        _ => false,
+    }
+}
+
 fn parse_codex_line_with_ts(line: &str, file_mtime_ms: u64, now: u64) -> Option<(u64, LiveQuota)> {
     let line = line.trim_start_matches('\u{feff}');
     if !line.contains("\"rate_limits\"") {
@@ -1830,6 +1853,9 @@ fn parse_codex_line_with_ts(line: &str, file_mtime_ms: u64, now: u64) -> Option<
     let rl = [&v["payload"]["rate_limits"], &v["rate_limits"], &v["payload"]["info"]["rate_limits"]]
         .into_iter()
         .find(|x| x.is_object())?;
+    if !codex_is_account_rate_limit(rl) {
+        return None;
+    }
     // A future event timestamp (clock skew, copied file, forged log) must not
     // win "newest" forever: fall back to the file mtime, clamped to now.
     let event_ms = v["timestamp"]
@@ -1913,6 +1939,8 @@ fn codex_live_quota_from_root(root: &Path) -> Result<LiveQuota, String> {
         }
         let text = String::from_utf8_lossy(&buf);
         let mtime_ms = mtime.duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+        // Walk backward to the last *account-level* snapshot. The last
+        // `rate_limits` line is often a per-model bucket at 0% used.
         if let Some((event_ms, q)) = text.lines().rev().find_map(|l| parse_codex_line_with_ts(l, mtime_ms, now)) {
             if best.as_ref().is_none_or(|(best_ts, _)| event_ms > *best_ts) {
                 best = Some((event_ms, q));
@@ -2684,6 +2712,55 @@ mod tests {
         }
         let q = codex_live_quota_from_root(&dir).expect("should find rate_limits past the old 20-file cap");
         assert_eq!(q.remaining, 75.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hook_json_strips_utf8_bom() {
+        // serde_json rejects a leading BOM; Windows editors write one when a
+        // hook payload is saved as UTF-8 and then posted.
+        let task_raw = b"\xEF\xBB\xBF{\"source\":\"claude\",\"title\":\"t\",\"status\":\"running\"}";
+        assert!(serde_json::from_slice::<TaskIn>(task_raw).is_err());
+        let task = parse_hook_json::<TaskIn>(task_raw).expect("BOM-prefixed task JSON");
+        assert_eq!(task.status, "running");
+        assert_eq!(task.source.as_deref(), Some("claude"));
+
+        let quota_raw = b"\xEF\xBB\xBF{\"provider\":\"codex\",\"remaining\":42}";
+        assert!(serde_json::from_slice::<QuotaIn>(quota_raw).is_err());
+        let quota = parse_hook_json::<QuotaIn>(quota_raw).expect("BOM-prefixed quota JSON");
+        assert_eq!(quota.provider, "codex");
+        assert_eq!(quota.remaining, 42.0);
+
+        let plain = parse_hook_json::<TaskIn>(br#"{"status":"completed"}"#).expect("plain JSON");
+        assert_eq!(plain.status, "completed");
+    }
+
+    #[test]
+    fn codex_scan_ignores_trailing_per_model_zero_bucket() {
+        let now = 1_796_125_000_000u64;
+        let account = r#"{"timestamp":"2026-12-01T10:00:00Z","payload":{"rate_limits":{"limit_id":"codex","primary":{"used_percent":80,"window_minutes":300}}}}"#;
+        let per_model = r#"{"timestamp":"2026-12-01T10:00:01Z","payload":{"rate_limits":{"limit_id":"codex_bengalfox","limit_name":"GPT-5.3-Codex-Spark","primary":{"used_percent":0.0,"window_minutes":300},"secondary":{"used_percent":0.0,"window_minutes":10080}}}}"#;
+        let premium = r#"{"timestamp":"2026-12-01T10:00:02Z","payload":{"rate_limits":{"limit_id":"premium","primary":null,"secondary":null,"credits":{"has_credits":false,"unlimited":false,"balance":"0"}}}}"#;
+        // Legacy logs omit limit_id; those remain the account quota.
+        assert_eq!(
+            parse_codex_line(
+                r#"{"payload":{"rate_limits":{"primary":{"used_percent":75,"window_minutes":300}}}}"#,
+                now,
+                now
+            )
+            .map(|q| q.remaining),
+            Some(25.0)
+        );
+        assert_eq!(parse_codex_line(account, now, now).map(|q| q.remaining), Some(20.0));
+        assert!(parse_codex_line(per_model, now, now).is_none(), "per-model 0% bucket is not the account quota");
+        assert!(parse_codex_line(premium, now, now).is_none());
+
+        let dir = std::env::temp_dir().join(format!("aqb-codex-bucket-{}-{}", std::process::id(), now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session.jsonl");
+        std::fs::write(&path, format!("{account}\n{per_model}\n{premium}\n")).unwrap();
+        let q = codex_live_quota_from_root(&dir).expect("account-level snapshot should still be readable");
+        assert_eq!(q.remaining, 20.0, "scanner must keep the account-level 80% used snapshot, not a trailing 0% per-model bucket");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
