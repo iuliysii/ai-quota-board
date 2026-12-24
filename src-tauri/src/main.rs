@@ -237,13 +237,53 @@ impl Default for Prefs {
     }
 }
 
+/// UTF-8 BOM is not whitespace in Rust, so `trim()` leaves it in place.
+/// Windows Notepad and PowerShell 5 `Set-Content -Encoding UTF8` write one.
+fn strip_utf8_bom(s: &str) -> &str {
+    s.strip_prefix('\u{feff}').unwrap_or(s)
+}
+
 fn parse_prefs(raw: &str) -> Prefs {
-    serde_json::from_str::<Prefs>(raw).unwrap_or_default()
+    serde_json::from_str::<Prefs>(strip_utf8_bom(raw)).unwrap_or_default()
+}
+
+/// Windows ERROR_ACCESS_DENIED (5), SHARING_VIOLATION (32), LOCK_VIOLATION (33)
+/// and DELETE_PENDING (303) are typically transient: Defender, the search
+/// indexer, or another reader opened the file without FILE_SHARE_DELETE.
+#[cfg(windows)]
+fn is_transient_file_lock(err: &std::io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(5 | 32 | 33 | 303))
+}
+
+fn retry_transient_io<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    #[cfg(not(windows))]
+    {
+        op()
+    }
+    #[cfg(windows)]
+    {
+        let mut delay_ms = 10u64;
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            match op() {
+                Ok(v) => return Ok(v),
+                Err(e) if is_transient_file_lock(&e) && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                    delay_ms = (delay_ms * 2).min(80);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+fn read_to_string_retry(path: &Path) -> std::io::Result<String> {
+    retry_transient_io(|| std::fs::read_to_string(path))
 }
 
 fn load_prefs() -> Prefs {
     prefs_path()
-        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|p| read_to_string_retry(&p).ok())
         .map(|s| parse_prefs(&s))
         .unwrap_or_default()
 }
@@ -254,17 +294,17 @@ fn load_prefs() -> Prefs {
 fn atomic_write_file(path: &Path, body: &[u8]) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return false };
     let tmp = path.with_file_name(format!("{name}.tmp"));
-    let wrote = (|| -> std::io::Result<()> {
+    let wrote = retry_transient_io(|| {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(body)?;
         f.sync_all()?;
         Ok(())
-    })();
+    });
     if wrote.is_err() {
         let _ = std::fs::remove_file(&tmp);
         return false;
     }
-    if std::fs::rename(&tmp, path).is_err() {
+    if retry_transient_io(|| std::fs::rename(&tmp, path)).is_err() {
         let _ = std::fs::remove_file(&tmp);
         return false;
     }
@@ -479,11 +519,15 @@ fn env_hook_token() -> EnvHookToken {
     classify_env_hook_token(std::env::var("QB_HOOK_TOKEN").ok().as_deref())
 }
 
+fn normalize_token_text(raw: &str) -> Option<String> {
+    let t = strip_utf8_bom(raw).trim();
+    (t.len() >= MIN_HOOK_TOKEN_LEN).then_some(t.to_string())
+}
+
 fn read_token_file() -> Option<String> {
     let path = hook_token_file_path()?;
-    let t = std::fs::read_to_string(path).ok()?;
-    let t = t.trim().to_string();
-    (t.len() >= MIN_HOOK_TOKEN_LEN).then_some(t)
+    let t = read_to_string_retry(&path).ok()?;
+    normalize_token_text(&t)
 }
 
 /// Called only after this instance successfully bound the hook port, so a
@@ -532,7 +576,11 @@ fn cleanup_hook_token() {
         _ => None,
     };
     if let (Some(path), Some(token)) = (path, HOOK_TOKEN.get()) {
-        if std::fs::read_to_string(path).map(|t| token_eq(t.trim(), token)).unwrap_or(false) {
+        if read_to_string_retry(path)
+            .ok()
+            .and_then(|t| normalize_token_text(&t))
+            .is_some_and(|t| token_eq(&t, token))
+        {
             let _ = std::fs::remove_file(path);
         }
     }
@@ -1643,6 +1691,7 @@ type Pools = std::collections::HashMap<(&'static str, &'static str), Win>;
 // Claude and GPT Models\tFive Hour Limit Remaining\t40%\t2026-12-09T03:10:00Z
 fn parse_agy_pools(text: &str) -> Pools {
     let clean = strip_ansi(text);
+    let clean = strip_utf8_bom(&clean);
     let mut pools = Pools::new();
     for line in clean.lines() {
         let cols = split_cols(line);
@@ -1673,8 +1722,9 @@ fn parse_agy_pools(text: &str) -> Pools {
         // read as 19% remaining. A label with neither (or both) keywords is
         // rejected outright instead of guessed.
         let label_lc = label_parts.join(" ").to_ascii_lowercase();
-        let is_used = label_lc.contains("used") || label_lc.contains("usage");
-        let is_remaining = ["remaining", "left", "available"].iter().any(|k| label_lc.contains(k));
+        // Bounded tokens: `contains("used")` matched `unused`, and `left` matched `leftover`.
+        let is_used = has_bounded_token(&label_lc, "used") || has_bounded_token(&label_lc, "usage");
+        let is_remaining = ["remaining", "left", "available"].iter().any(|k| has_bounded_token(&label_lc, k));
         let remaining = match (is_used, is_remaining) {
             (true, false) => 100.0 - pct.clamp(0.0, 100.0),
             (false, true) => pct.clamp(0.0, 100.0),
@@ -2449,6 +2499,35 @@ mod tests {
         let encoded = serde_json::to_string(&Prefs { notifications: false }).unwrap();
         assert_eq!(parse_prefs(&encoded), Prefs { notifications: false });
         assert_eq!(Prefs::default(), Prefs { notifications: true });
+        // Windows Notepad / PowerShell 5 UTF-8 writes a BOM. serde_json rejects
+        // it, and the old fallback silently turned notifications back on.
+        let bom = format!("\u{feff}{}", r#"{"notifications":false}"#);
+        assert!(!parse_prefs(&bom).notifications, "UTF-8 BOM must not discard prefs.json");
+    }
+
+    #[test]
+    fn token_text_strips_utf8_bom() {
+        let token = "abcdef0123456789";
+        assert_eq!(normalize_token_text(token).as_deref(), Some(token));
+        assert_eq!(normalize_token_text(&format!("\u{feff}{token}\n")).as_deref(), Some(token));
+        assert_eq!(normalize_token_text("\u{feff}short"), None);
+        // Rust trim does not treat BOM as whitespace; a BOM-prefixed file used
+        // to keep U+FEFF and fail the single-instance challenge.
+        assert!("\u{feff}abcdef0123456789".trim().starts_with('\u{feff}'));
+    }
+
+    #[test]
+    fn agy_used_keywords_require_token_boundaries() {
+        // "unused".contains("used") used to invert 19% unused into 81% remaining.
+        assert!(parse_agy_pools("Gemini Models\tWeekly Limit Unused\t19%\t2026-12-12T23:53:58Z\n").is_empty());
+        // "leftover".contains("left") used to accept a row with no remaining keyword.
+        assert!(parse_agy_pools("Gemini Models\tWeekly leftover\t19%\t2026-12-12T23:53:58Z\n").is_empty());
+        let used = parse_agy_pools("Gemini Models\tWeekly Limit Used\t19%\t2026-12-12T23:53:58Z\n");
+        assert_eq!(used[&("gemini", "weekly")].remaining, 81.0);
+        let left = parse_agy_pools("Gemini Models\tWeekly Limit Left\t19%\t2026-12-12T23:53:58Z\n");
+        assert_eq!(left[&("gemini", "weekly")].remaining, 19.0);
+        let bom = parse_agy_pools("\u{feff}Gemini Models\tWeekly Limit Remaining\t42%\t2026-12-12T23:53:58Z\n");
+        assert_eq!(bom[&("gemini", "weekly")].remaining, 42.0);
     }
 
     #[test]

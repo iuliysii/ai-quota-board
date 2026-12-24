@@ -29,6 +29,9 @@ const RISK = {
   'unofficial-api': { label: 'Unofficial API', cls: 'risk', tip: 'Opt-in placeholder. Unofficial endpoints may violate provider ToS. Not implemented: no requests are made.' },
   live: { label: 'Live', cls: 'ok', tip: 'Real quota: official `agy usage` CLI (Gemini/Claude pools) + read-only Codex session log. No cookies, no keys.' },
 };
+// Own properties only: RISK['constructor'] / RISK['toString'] are inherited and
+// used to survive load() as a "valid" mode, then render badge text "undefined".
+const isRisk = (mode) => typeof mode === 'string' && Object.hasOwn(RISK, mode);
 
 // ---------- State ----------
 const defaults = () => ({
@@ -58,7 +61,7 @@ function load() {
         // resetAt to detect a quota-window switch and drop stale samples.
         r.sampleResetAt = Number.isFinite(sp.sampleResetAt) && sp.sampleResetAt > 0 ? sp.sampleResetAt : null;
         if (typeof sp.mode === 'string') r.mode = sp.mode;
-        if (typeof sp.prevMode === 'string' && RISK[sp.prevMode] && sp.prevMode !== 'live' && sp.prevMode !== 'demo') r.prevMode = sp.prevMode;
+        if (typeof sp.prevMode === 'string' && isRisk(sp.prevMode) && sp.prevMode !== 'live' && sp.prevMode !== 'demo') r.prevMode = sp.prevMode;
         if (typeof sp.detail === 'string') r.detail = sp.detail;
         r.stale = sp.stale === true;
         r.liveError = ''; // transient, not persisted
@@ -70,7 +73,7 @@ function load() {
   } catch { /* corrupted storage: fall back to defaults */ }
   for (const r of Object.values(d.providers)) {
     if (r.mode === 'live' && !d.settings.live) { r.mode = r.prevMode; r.detail = ''; }
-    if (!RISK[r.mode] || r.mode === 'demo' || (r.mode === 'unofficial-api' && !d.settings.unofficial)) r.mode = 'manual';
+    if (!isRisk(r.mode) || r.mode === 'demo' || (r.mode === 'unofficial-api' && !d.settings.unofficial)) r.mode = 'manual';
     if (r.prevMode === 'unofficial-api' && !d.settings.unofficial) r.prevMode = 'manual';
     if (!d.settings.live) { r.liveError = ''; if (r.detail && r.mode === 'manual') r.detail = ''; }
     if (r.mode !== 'live') r.stale = false;
@@ -221,7 +224,7 @@ function saveForm(id) {
   const ts = f.resetAt.value ? new Date(f.resetAt.value).getTime() : NaN;
   rec.resetAt = Number.isFinite(ts) && ts > 0 ? ts : null;
   let mode = f.mode.value;
-  if (!RISK[mode] || mode === 'demo' || (mode === 'unofficial-api' && !state.settings.unofficial) || (mode === 'live' && !state.settings.live)) mode = 'manual';
+  if (!isRisk(mode) || mode === 'demo' || (mode === 'unofficial-api' && !state.settings.unofficial) || (mode === 'live' && !state.settings.live)) mode = 'manual';
   rec.mode = mode;
   rec.stale = false;
   rec.detail = '';
@@ -245,7 +248,7 @@ function update(id) {
   // Refresh failure leaves the previous numbers on screen, so treat the card
   // as stale even when the backend never marked the payload stale.
   const stale = mode === 'live' && (!!v.stale || liveErr);
-  const risk = RISK[mode];
+  const risk = isRisk(mode) ? RISK[mode] : RISK.manual;
   c.el.classList.toggle('stale', stale);
   c.badge.textContent = liveErr ? 'Live · refresh failed' : stale ? 'Live · stale' : risk.label;
   c.badge.className = `badge ${liveErr ? 'warn' : stale ? 'stale' : risk.cls}`;
