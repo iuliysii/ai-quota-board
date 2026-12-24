@@ -211,6 +211,11 @@ fn prefs_path() -> Option<PathBuf> {
 
 const LOW_QUOTA_PCT: f64 = 20.0;
 const LOW_QUOTA_COOLDOWN_MS: u64 = 60 * 60 * 1000;
+/// Dedupe window for repeated waiting_approval POSTs on the same source+title
+/// key. Heartbeats within this window refresh last_seen_ms and stay suppressed;
+/// a fresh waiting_approval after silence >= this window notifies again even if
+/// the hook setup does not post an intermediate running status.
+const WAITING_NOTIFY_DEDUPE_MS: u64 = 60 * 1000;
 const NOTIFY_TEXT_MAX: usize = 80;
 /// Cap the waiting-approval edge-trigger map. Hook titles are attacker-controlled
 /// (any local process with the token) and were previously retained forever.
@@ -342,9 +347,25 @@ fn task_notify_key(source: &str, title: &str) -> String {
     format!("{source}\0{title}")
 }
 
-/// Edge-trigger: notify only when a task enters waiting_approval, not on repeats.
-fn should_notify_waiting(prev_status: Option<&str>, status: &str) -> bool {
-    status == "waiting_approval" && prev_status != Some("waiting_approval")
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WaitingState {
+    status: String,
+    last_seen_ms: u64,
+}
+
+/// Edge-trigger with a dedupe window: notify when a task enters
+/// waiting_approval, or when it posts waiting_approval again after being silent
+/// for at least WAITING_NOTIFY_DEDUPE_MS.
+fn should_notify_waiting(prev: Option<&WaitingState>, status: &str, now_ms: u64) -> bool {
+    if status != "waiting_approval" {
+        return false;
+    }
+    match prev {
+        Some(p) if p.status == "waiting_approval" => {
+            now_ms.saturating_sub(p.last_seen_ms) >= WAITING_NOTIFY_DEDUPE_MS
+        }
+        _ => true,
+    }
 }
 
 /// Low-quota notify: skip the first observation, fire only on a drop through
@@ -367,7 +388,7 @@ fn should_notify_low_quota(prev: Option<f64>, remaining: f64, last_notify_ms: Op
 
 struct NotifyRuntime {
     prefs: Prefs,
-    waiting: HashMap<String, String>,
+    waiting: HashMap<String, WaitingState>,
     quota_prev: HashMap<String, f64>,
     quota_last_notify: HashMap<String, u64>,
 }
@@ -410,20 +431,30 @@ fn set_notifications_enabled(on: bool) -> bool {
     }
 }
 
-/// Record the latest status for a source+title key, evicting a non-waiting
-/// entry first so a flood of unique titles cannot grow without bound.
-fn remember_waiting_status(waiting: &mut HashMap<String, String>, key: String, status: String) {
+/// Record the latest status and timestamp for a source+title key, evicting a
+/// non-waiting entry first so a flood of unique titles cannot grow without bound.
+fn remember_waiting_status(
+    waiting: &mut HashMap<String, WaitingState>,
+    key: String,
+    status: String,
+    now_ms: u64,
+) {
     if !waiting.contains_key(&key) && waiting.len() >= MAX_WAITING_NOTIFY_KEYS {
         let victim = waiting
             .iter()
-            .find(|(_, s)| s.as_str() != "waiting_approval")
+            .find(|(_, s)| s.status != "waiting_approval")
             .map(|(k, _)| k.clone())
-            .or_else(|| waiting.keys().next().cloned());
+            .or_else(|| {
+                waiting
+                    .iter()
+                    .min_by_key(|(_, s)| s.last_seen_ms)
+                    .map(|(k, _)| k.clone())
+            });
         if let Some(v) = victim {
             waiting.remove(&v);
         }
     }
-    waiting.insert(key, status);
+    waiting.insert(key, WaitingState { status, last_seen_ms: now_ms });
 }
 
 fn show_notification(app: &AppHandle, title: &str, body: &str) {
@@ -434,11 +465,12 @@ fn show_notification(app: &AppHandle, title: &str, body: &str) {
 
 fn maybe_notify_waiting(app: &AppHandle, task: &Task) {
     let key = task_notify_key(&task.source, &task.title);
+    let now = now_ms();
     let fire = {
         let mut st = notify_runtime().lock().unwrap_or_else(|e| e.into_inner());
-        let prev = st.waiting.get(&key).cloned();
-        let fire = st.prefs.notifications && should_notify_waiting(prev.as_deref(), &task.status);
-        remember_waiting_status(&mut st.waiting, key, task.status.clone());
+        let fire = st.prefs.notifications
+            && should_notify_waiting(st.waiting.get(&key), &task.status, now);
+        remember_waiting_status(&mut st.waiting, key, task.status.clone(), now);
         fire
     };
     if fire {
@@ -2560,12 +2592,97 @@ mod tests {
 
     #[test]
     fn waiting_approval_is_edge_triggered() {
-        assert!(should_notify_waiting(None, "waiting_approval"));
-        assert!(should_notify_waiting(Some("running"), "waiting_approval"));
-        assert!(!should_notify_waiting(Some("waiting_approval"), "waiting_approval"));
-        assert!(!should_notify_waiting(Some("waiting_approval"), "running"));
-        assert!(!should_notify_waiting(None, "running"));
+        let t0 = 1_000_000;
+        let state = |status: &str, last_seen_ms: u64| WaitingState {
+            status: status.into(),
+            last_seen_ms,
+        };
+        assert!(should_notify_waiting(None, "waiting_approval", t0));
+        assert!(should_notify_waiting(Some(&state("running", t0)), "waiting_approval", t0 + 1));
+        assert!(should_notify_waiting(Some(&state("completed", t0)), "waiting_approval", t0 + 1));
+        assert!(!should_notify_waiting(
+            Some(&state("waiting_approval", t0)),
+            "waiting_approval",
+            t0 + WAITING_NOTIFY_DEDUPE_MS - 1
+        ));
+        assert!(!should_notify_waiting(Some(&state("waiting_approval", t0)), "running", t0 + 1));
+        assert!(!should_notify_waiting(None, "running", t0));
         assert_eq!(task_notify_key("claude", "Review PR"), "claude\0Review PR");
+    }
+
+    #[test]
+    fn waiting_approval_renotifies_after_dedupe_window_without_intermediate_status() {
+        let mut waiting = HashMap::new();
+        let key = task_notify_key("claude", "Claude Code");
+        let t0 = 1_000_000;
+
+        // First approval prompt notifies.
+        assert!(should_notify_waiting(waiting.get(&key), "waiting_approval", t0));
+        remember_waiting_status(&mut waiting, key.clone(), "waiting_approval".into(), t0);
+
+        // Repeat within dedupe window stays suppressed.
+        let t_dup = t0 + 10_000;
+        assert!(!should_notify_waiting(waiting.get(&key), "waiting_approval", t_dup));
+        remember_waiting_status(&mut waiting, key.clone(), "waiting_approval".into(), t_dup);
+
+        // Regression: user approves, agent continues without posting running, then
+        // hits a second approval prompt after more than WAITING_NOTIFY_DEDUPE_MS.
+        let t_second = t_dup + WAITING_NOTIFY_DEDUPE_MS;
+        assert!(should_notify_waiting(waiting.get(&key), "waiting_approval", t_second));
+        remember_waiting_status(&mut waiting, key.clone(), "waiting_approval".into(), t_second);
+
+        // Immediately after that second notification, another duplicate is suppressed again.
+        assert!(!should_notify_waiting(
+            waiting.get(&key),
+            "waiting_approval",
+            t_second + WAITING_NOTIFY_DEDUPE_MS - 1
+        ));
+    }
+
+    #[test]
+    fn waiting_approval_heartbeat_within_window_stays_suppressed() {
+        let mut waiting = HashMap::new();
+        let key = task_notify_key("claude", "Heartbeat task");
+        let t0 = 2_000_000;
+
+        assert!(should_notify_waiting(waiting.get(&key), "waiting_approval", t0));
+        remember_waiting_status(&mut waiting, key.clone(), "waiting_approval".into(), t0);
+
+        // Continuous heartbeats every 30s refresh last_seen_ms and must never re-notify,
+        // even after total elapsed time exceeds WAITING_NOTIFY_DEDUPE_MS.
+        let mut t = t0;
+        for _ in 0..5 {
+            t += WAITING_NOTIFY_DEDUPE_MS / 2;
+            assert!(!should_notify_waiting(waiting.get(&key), "waiting_approval", t));
+            remember_waiting_status(&mut waiting, key.clone(), "waiting_approval".into(), t);
+        }
+        assert!(t - t0 > WAITING_NOTIFY_DEDUPE_MS);
+
+        // Once heartbeats stop for at least the dedupe window, a fresh waiting_approval notifies.
+        assert!(should_notify_waiting(
+            waiting.get(&key),
+            "waiting_approval",
+            t + WAITING_NOTIFY_DEDUPE_MS
+        ));
+    }
+
+    #[test]
+    fn waiting_approval_via_running_or_completed_renotifies_immediately() {
+        let mut waiting = HashMap::new();
+        let t0 = 3_000_000;
+
+        for (title, mid_status) in [("via-running", "running"), ("via-completed", "completed")] {
+            let key = task_notify_key("claude", title);
+            assert!(should_notify_waiting(waiting.get(&key), "waiting_approval", t0));
+            remember_waiting_status(&mut waiting, key.clone(), "waiting_approval".into(), t0);
+
+            assert!(!should_notify_waiting(waiting.get(&key), mid_status, t0 + 1_000));
+            remember_waiting_status(&mut waiting, key.clone(), mid_status.into(), t0 + 1_000);
+
+            // Well inside the 60s window, transitioning back from running/completed notifies immediately.
+            assert!(should_notify_waiting(waiting.get(&key), "waiting_approval", t0 + 2_000));
+            remember_waiting_status(&mut waiting, key, "waiting_approval".into(), t0 + 2_000);
+        }
     }
 
     #[test]
@@ -2675,19 +2792,32 @@ mod tests {
     #[test]
     fn waiting_notify_map_is_capped_and_prefers_evicting_idle_keys() {
         let mut waiting = HashMap::new();
+        let t0 = 1_000_000;
         for i in 0..MAX_WAITING_NOTIFY_KEYS {
-            remember_waiting_status(&mut waiting, format!("idle-{i}"), "completed".into());
+            remember_waiting_status(&mut waiting, format!("idle-{i}"), "completed".into(), t0 + i as u64);
         }
-        remember_waiting_status(&mut waiting, "keep-waiting".into(), "waiting_approval".into());
+        remember_waiting_status(&mut waiting, "keep-waiting".into(), "waiting_approval".into(), t0 + 1_000);
         assert_eq!(waiting.len(), MAX_WAITING_NOTIFY_KEYS);
-        assert_eq!(waiting.get("keep-waiting").map(String::as_str), Some("waiting_approval"));
-        assert!(waiting.values().any(|s| s == "completed"), "an idle key should have been evicted");
+        assert_eq!(
+            waiting.get("keep-waiting"),
+            Some(&WaitingState {
+                status: "waiting_approval".into(),
+                last_seen_ms: t0 + 1_000,
+            })
+        );
+        assert!(waiting.values().any(|s| s.status == "completed"), "an idle key should have been evicted");
 
         // Updating an existing key must not evict anyone else.
         let before = waiting.len();
-        remember_waiting_status(&mut waiting, "keep-waiting".into(), "running".into());
+        remember_waiting_status(&mut waiting, "keep-waiting".into(), "running".into(), t0 + 2_000);
         assert_eq!(waiting.len(), before);
-        assert_eq!(waiting.get("keep-waiting").map(String::as_str), Some("running"));
+        assert_eq!(
+            waiting.get("keep-waiting"),
+            Some(&WaitingState {
+                status: "running".into(),
+                last_seen_ms: t0 + 2_000,
+            })
+        );
     }
 
     #[test]
