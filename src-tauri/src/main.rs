@@ -156,6 +156,14 @@ fn prefs_path() -> Option<PathBuf> {
 const LOW_QUOTA_PCT: f64 = 20.0;
 const LOW_QUOTA_COOLDOWN_MS: u64 = 60 * 60 * 1000;
 const NOTIFY_TEXT_MAX: usize = 80;
+/// Cap the waiting-approval edge-trigger map. Hook titles are attacker-controlled
+/// (any local process with the token) and were previously retained forever.
+const MAX_WAITING_NOTIFY_KEYS: usize = 256;
+/// Codex session scan: keep a bounded newest-file set, always inspect this many
+/// newest logs, and keep going up to the hard cap if none of those had rate_limits.
+const CODEX_KEEP_FILES: usize = 256;
+const CODEX_SCAN_FILES: usize = 64;
+const CODEX_SCAN_HARD_CAP: usize = 256;
 
 /// Local tray prefs. Notifications default ON; missing or corrupt files keep that default.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -185,6 +193,29 @@ fn load_prefs() -> Prefs {
         .unwrap_or_default()
 }
 
+/// Write `body` to `path` via a sibling temp file, fsync, then rename over the
+/// destination. Used for prefs.json and the hook-token file so a crash cannot
+/// leave a half-written file, and so a later rewrite still replaces the old one.
+fn atomic_write_file(path: &Path, body: &[u8]) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return false };
+    let tmp = path.with_file_name(format!("{name}.tmp"));
+    let wrote = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(body)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if wrote.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    if std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    true
+}
+
 fn save_prefs(prefs: &Prefs) -> bool {
     let Some(path) = prefs_path() else { return false };
     let Some(parent) = path.parent() else { return false };
@@ -192,8 +223,7 @@ fn save_prefs(prefs: &Prefs) -> bool {
         return false;
     }
     let Ok(body) = serde_json::to_string_pretty(prefs) else { return false };
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, body).is_ok() && std::fs::rename(&tmp, path).is_ok()
+    atomic_write_file(&path, body.as_bytes())
 }
 
 fn notify_clip(s: &str, max: usize) -> String {
@@ -273,9 +303,31 @@ fn notifications_enabled() -> bool {
 
 fn set_notifications_enabled(on: bool) -> bool {
     let mut st = notify_runtime().lock().unwrap_or_else(|e| e.into_inner());
+    let prev = st.prefs.notifications;
     st.prefs.notifications = on;
-    save_prefs(&st.prefs);
-    st.prefs.notifications
+    if save_prefs(&st.prefs) {
+        on
+    } else {
+        // Disk write failed: keep the tray checkmark aligned with prefs.json.
+        st.prefs.notifications = prev;
+        prev
+    }
+}
+
+/// Record the latest status for a source+title key, evicting a non-waiting
+/// entry first so a flood of unique titles cannot grow without bound.
+fn remember_waiting_status(waiting: &mut HashMap<String, String>, key: String, status: String) {
+    if !waiting.contains_key(&key) && waiting.len() >= MAX_WAITING_NOTIFY_KEYS {
+        let victim = waiting
+            .iter()
+            .find(|(_, s)| s.as_str() != "waiting_approval")
+            .map(|(k, _)| k.clone())
+            .or_else(|| waiting.keys().next().cloned());
+        if let Some(v) = victim {
+            waiting.remove(&v);
+        }
+    }
+    waiting.insert(key, status);
 }
 
 fn show_notification(app: &AppHandle, title: &str, body: &str) {
@@ -290,7 +342,7 @@ fn maybe_notify_waiting(app: &AppHandle, task: &Task) {
         let mut st = notify_runtime().lock().unwrap_or_else(|e| e.into_inner());
         let prev = st.waiting.get(&key).cloned();
         let fire = st.prefs.notifications && should_notify_waiting(prev.as_deref(), &task.status);
-        st.waiting.insert(key, task.status.clone());
+        remember_waiting_status(&mut st.waiting, key, task.status.clone());
         fire
     };
     if fire {
@@ -407,8 +459,7 @@ fn init_hook_token() {
             return false;
         }
         // Write via temp + rename so a hook never reads a half-written token.
-        let tmp = path.with_extension("txt.tmp");
-        std::fs::write(&tmp, &token).is_ok() && std::fs::rename(&tmp, path).is_ok()
+        atomic_write_file(path, token.as_bytes())
     });
     let source = match (env_too_short, written) {
         (false, true) => HookTokenSource::File(target.expect("written implies a target path")),
@@ -1589,8 +1640,20 @@ fn parse_codex_line(line: &str, file_mtime_ms: u64, now: u64) -> Option<LiveQuot
     parse_codex_line_with_ts(line, file_mtime_ms, now).map(|(_, q)| q)
 }
 
+fn remember_session_file(out: &mut Vec<(SystemTime, PathBuf)>, modified: SystemTime, path: PathBuf) {
+    out.push((modified, path));
+    if out.len() >= CODEX_KEEP_FILES * 2 {
+        out.sort_by_key(|a| std::cmp::Reverse(a.0));
+        out.truncate(CODEX_KEEP_FILES);
+    }
+}
+
 fn codex_live_quota() -> Result<LiveQuota, String> {
     let root = codex_sessions_root().ok_or_else(|| "no home dir".to_string())?;
+    codex_live_quota_from_root(&root)
+}
+
+fn codex_live_quota_from_root(root: &Path) -> Result<LiveQuota, String> {
     let mut files: Vec<(SystemTime, PathBuf)> = Vec::new();
     fn walk(dir: &Path, depth: usize, out: &mut Vec<(SystemTime, PathBuf)>) {
         if depth > 6 {
@@ -1604,20 +1667,27 @@ fn codex_live_quota() -> Result<LiveQuota, String> {
                     walk(&p, depth + 1, out);
                 } else if ft.is_file() && p.extension().map(|x| x == "jsonl").unwrap_or(false) {
                     if let Ok(m) = e.metadata().and_then(|m| m.modified()) {
-                        out.push((m, p));
+                        remember_session_file(out, m, p);
                     }
                 }
             }
         }
     }
-    walk(&root, 0, &mut files);
+    walk(root, 0, &mut files);
     if files.is_empty() {
         return Err("no Codex session logs found".into());
     }
-    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files.sort_by_key(|a| std::cmp::Reverse(a.0));
+    files.truncate(CODEX_KEEP_FILES);
     let now = now_ms();
     let mut best: Option<(u64, LiveQuota)> = None;
-    for (mtime, path) in files.iter().take(20) {
+    for (i, (mtime, path)) in files.iter().enumerate() {
+        // Always inspect the newest CODEX_SCAN_FILES logs so a burst of empty
+        // sessions cannot hide the last rate_limits event. If those are empty,
+        // keep going up to CODEX_SCAN_HARD_CAP rather than giving up at 20.
+        if i >= CODEX_SCAN_HARD_CAP || (i >= CODEX_SCAN_FILES && best.is_some()) {
+            break;
+        }
         // Read only the tail: session files can be large, rate_limits repeats.
         use std::io::{Seek, SeekFrom};
         let Ok(mut f) = std::fs::File::open(path) else { continue };
@@ -1717,9 +1787,13 @@ fn fetch_quota(app: AppHandle) -> u64 {
                 }
             }
         }
-        for id in PROVIDERS {
-            if let Some(remaining) = providers.get(id).and_then(|q| q.get("remaining")).and_then(|v| v.as_f64()) {
-                maybe_notify_low_quota(&app, id, remaining);
+        // A cancelled fetch is an opted-out Live session (toggle off, reset, quit).
+        // Do not toast low quota from a reading the user just asked us to drop.
+        if !CANCEL_FETCH.load(Ordering::SeqCst) {
+            for id in PROVIDERS {
+                if let Some(remaining) = providers.get(id).and_then(|q| q.get("remaining")).and_then(|v| v.as_f64()) {
+                    maybe_notify_low_quota(&app, id, remaining);
+                }
             }
         }
         let _ = app.emit(
@@ -2243,5 +2317,63 @@ mod tests {
 
         FETCHING.store(false, Ordering::SeqCst);
         CANCEL_FETCH.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn atomic_write_replaces_existing_file() {
+        let dir = std::env::temp_dir().join(format!("aqb-atomic-{}-{}", std::process::id(), now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("prefs.json");
+        assert!(atomic_write_file(&path, b"{\"notifications\":true}"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"notifications\":true}");
+        // Second write must replace the existing destination; prefs toggles
+        // rewrite the same path on every Notifications click.
+        assert!(atomic_write_file(&path, b"{\"notifications\":false}"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"notifications\":false}");
+        assert!(!path.with_file_name("prefs.json.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn waiting_notify_map_is_capped_and_prefers_evicting_idle_keys() {
+        let mut waiting = HashMap::new();
+        for i in 0..MAX_WAITING_NOTIFY_KEYS {
+            remember_waiting_status(&mut waiting, format!("idle-{i}"), "completed".into());
+        }
+        remember_waiting_status(&mut waiting, "keep-waiting".into(), "waiting_approval".into());
+        assert_eq!(waiting.len(), MAX_WAITING_NOTIFY_KEYS);
+        assert_eq!(waiting.get("keep-waiting").map(String::as_str), Some("waiting_approval"));
+        assert!(waiting.values().any(|s| s == "completed"), "an idle key should have been evicted");
+
+        // Updating an existing key must not evict anyone else.
+        let before = waiting.len();
+        remember_waiting_status(&mut waiting, "keep-waiting".into(), "running".into());
+        assert_eq!(waiting.len(), before);
+        assert_eq!(waiting.get("keep-waiting").map(String::as_str), Some("running"));
+    }
+
+    #[test]
+    fn codex_scan_finds_rate_limits_beyond_twenty_empty_sessions() {
+        let dir = std::env::temp_dir().join(format!("aqb-codex-{}-{}", std::process::id(), now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let older = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let newer = older + Duration::from_secs(60);
+        let quota_path = dir.join("with-limits.jsonl");
+        std::fs::write(
+            &quota_path,
+            r#"{"timestamp":"2026-12-01T10:00:00Z","payload":{"rate_limits":{"primary":{"used_percent":25,"window_minutes":300}}}}"#,
+        )
+        .unwrap();
+        std::fs::File::options().write(true).open(&quota_path).unwrap().set_modified(older).unwrap();
+        // 24 newer sessions with no rate_limits used to hide the older file
+        // because the scanner stopped after the 20 newest jsonl files.
+        for i in 0..24 {
+            let p = dir.join(format!("empty-{i}.jsonl"));
+            std::fs::write(&p, "{\"type\":\"session_meta\"}\n").unwrap();
+            std::fs::File::options().write(true).open(&p).unwrap().set_modified(newer).unwrap();
+        }
+        let q = codex_live_quota_from_root(&dir).expect("should find rate_limits past the old 20-file cap");
+        assert_eq!(q.remaining, 75.0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
