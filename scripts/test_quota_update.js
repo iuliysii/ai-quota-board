@@ -121,7 +121,13 @@ function bootWith(seed) {
   };
   vm.createContext(sandbox);
   vm.runInContext(appJs, sandbox);
-  return { els, handlers, read: () => JSON.parse(store['qb.v1']) };
+  return {
+    els,
+    handlers,
+    read: () => JSON.parse(store['qb.v1']),
+    provider: (id) => vm.runInContext(`state.providers.${id}`, sandbox),
+    card: (id) => vm.runInContext(`cards.${id}`, sandbox),
+  };
 }
 
 {
@@ -203,6 +209,25 @@ function bootWith(seed) {
   handlers['quota-update']({ payload: { provider: 'claude', remaining: 45, resetAt: future + 6 * 3600e3 } });
   assert.deepStrictEqual(read().providers.claude.samples.map((s) => s.r), [45],
     'switching to a different reset window (>120s) must clear old samples');
+}
+
+// Regression: localStorage mode/prevMode values that collide with Object
+// prototype keys (constructor, toString, ...) used to survive load() because
+// RISK[mode] is inherited and truthy, then the badge rendered "undefined".
+{
+  const { provider, card } = bootWith({
+    settings: { demo: false, unofficial: false, capsule: true, live: false, pinned: false },
+    providers: {
+      claude: {
+        remaining: 50, resetAt: null, mode: 'constructor', prevMode: 'toString',
+        samples: [], sampleResetAt: null, detail: '', liveError: '',
+      },
+    },
+  });
+  const rec = provider('claude');
+  assert.strictEqual(rec.mode, 'manual', `prototype mode must fall back to manual, got ${rec.mode}`);
+  assert.strictEqual(rec.prevMode, 'manual', `prototype prevMode must fall back to manual, got ${rec.prevMode}`);
+  assert.strictEqual(card('claude').badge.textContent, 'Manual');
 }
 
 console.log('test_quota_update: ok');
