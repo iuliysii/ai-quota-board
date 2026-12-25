@@ -6,11 +6,13 @@ const vm = require('vm');
 const assert = require('assert');
 
 const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'capsule.js'), 'utf8');
+const appSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'app.js'), 'utf8');
 
 function createHarness() {
   const els = {};
   const handlers = {};
   const invoked = [];
+  const store = {};
   let now = 1000;
   const sandbox = {
     console,
@@ -19,7 +21,11 @@ function createHarness() {
     clearInterval() {},
     setTimeout: () => 0,
     clearTimeout() {},
-    localStorage: { getItem: () => null },
+    localStorage: {
+      getItem: (k) => (k in store ? store[k] : null),
+      setItem: (k, v) => { store[k] = String(v); },
+      removeItem: (k) => { delete store[k]; },
+    },
     document: {
       getElementById: (id) => (els[id] ||= { textContent: '', className: '', style: {}, onclick: null }),
     },
@@ -32,7 +38,7 @@ function createHarness() {
   };
   vm.createContext(sandbox);
   vm.runInContext(src, sandbox);
-  return { els, handlers, invoked };
+  return { els, handlers, invoked, store };
 }
 
 // 1. Same source ('claude'): demo must not overwrite or clear real waiting_approval task.
@@ -95,6 +101,103 @@ function createHarness() {
 
   handlers['task-clear']({ payload: { demo: true } });
   assert.strictEqual(els.capCount.textContent, '+31', 'demo clear must not reduce real task count');
+}
+
+// 5. Re-enabling capsule shows existing waiting_approval tasks, never shows when empty or disabled.
+{
+  const { els, handlers, invoked, store } = createHarness();
+  store['qb.v1'] = JSON.stringify({ settings: { capsule: false } });
+
+  handlers['task-update']({ payload: { source: 'claude', title: 'Approve deploy', status: 'waiting_approval' } });
+  assert.deepStrictEqual(invoked, [], 'disabled capsule must not show on task-update');
+
+  handlers['capsule-visibility']({ payload: { enabled: false } });
+  assert.deepStrictEqual(invoked, [], 'capsule-visibility enabled:false must not show');
+
+  store['qb.v1'] = JSON.stringify({ settings: { capsule: true } });
+  handlers['capsule-visibility']({ payload: { enabled: true } });
+  assert.deepStrictEqual(invoked, ['show_capsule'], 're-enabling capsule with pending task must show');
+  assert.strictEqual(els.capTitle.textContent, 'Approve deploy');
+  assert.strictEqual(els.capsule.className, 'capsule waiting_approval');
+}
+
+{
+  const { handlers, invoked, store } = createHarness();
+  store['qb.v1'] = JSON.stringify({ settings: { capsule: true } });
+  handlers['capsule-visibility']({ payload: { enabled: true } });
+  assert.deepStrictEqual(invoked, [], 're-enabling capsule with empty task table must not show');
+}
+
+// 6. app.js optCapsule toggle emits capsule-visibility on enable and hides on disable.
+{
+  const makeEl = () => ({
+    style: {},
+    classList: { add() {}, toggle() {}, contains: () => true },
+    querySelector: () => makeEl(),
+    appendChild() {},
+    elements: {
+      remaining: { value: '' },
+      resetAt: { value: '' },
+      mode: { value: 'manual', querySelector: () => ({ disabled: false }) },
+    },
+    textContent: '',
+    title: '',
+    className: '',
+    disabled: false,
+    checked: false,
+  });
+  const store = {
+    'qb.v1': JSON.stringify({
+      settings: { demo: false, unofficial: false, capsule: false, live: false, pinned: false },
+      providers: {},
+    }),
+  };
+  const els = {};
+  const emitted = [];
+  const invoked = [];
+  const sandbox = {
+    console,
+    setInterval: () => 0,
+    clearInterval() {},
+    setTimeout,
+    clearTimeout,
+    localStorage: {
+      getItem: (k) => (k in store ? store[k] : null),
+      setItem: (k, v) => { store[k] = String(v); },
+      removeItem: (k) => { delete store[k]; },
+    },
+    document: {
+      getElementById: (id) => (els[id] ??= makeEl()),
+      createElement: () => makeEl(),
+      addEventListener() {},
+    },
+    window: {
+      __TAURI__: {
+        core: { invoke: (cmd) => { invoked.push(cmd); return Promise.resolve(null); } },
+        event: {
+          emit: (ev, payload) => { emitted.push({ ev, payload }); },
+          listen() {},
+        },
+      },
+    },
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(appSrc, sandbox);
+  invoked.length = 0;
+
+  els.optCapsule.onchange({ target: { checked: true } });
+  assert.strictEqual(emitted.length, 1, 'enabling optCapsule must emit one event');
+  assert.strictEqual(emitted[0].ev, 'capsule-visibility');
+  assert.strictEqual(emitted[0].payload?.enabled, true,
+    'enabling optCapsule must emit capsule-visibility { enabled: true }');
+  assert.deepStrictEqual(invoked, [], 'enabling optCapsule must not unconditionally invoke show_capsule');
+  assert.strictEqual(JSON.parse(store['qb.v1']).settings.capsule, true);
+
+  emitted.length = 0;
+  els.optCapsule.onchange({ target: { checked: false } });
+  assert.deepStrictEqual(emitted, [], 'disabling optCapsule should not emit capsule-visibility');
+  assert.deepStrictEqual(invoked, ['hide_capsule'], 'disabling optCapsule must invoke hide_capsule');
+  assert.strictEqual(JSON.parse(store['qb.v1']).settings.capsule, false);
 }
 
 console.log('capsule demo isolation ok');

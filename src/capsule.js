@@ -128,5 +128,13 @@ if (T) {
     render();
     if (!tasks.size) hideIfEmptySoon();
   });
+  T.event.listen('capsule-visibility', (e) => {
+    if (e.payload?.enabled === true && tasks.size) {
+      clearTimeout(hideTimer);
+      hideTimer = null;
+      render();
+      invoke('show_capsule');
+    }
+  });
 }
 render();

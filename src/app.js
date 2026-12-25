@@ -356,7 +356,8 @@ function bindUI() {
   $('optCapsule').onchange = (e) => {
     state.settings.capsule = e.target.checked;
     save();
-    if (!e.target.checked) invoke('hide_capsule');
+    if (e.target.checked) emit('capsule-visibility', { enabled: true });
+    else invoke('hide_capsule');
   };
   $('optLive').onchange = (e) => setLive(e.target.checked);
   $('refreshLive').onclick = () => { if (state.settings.live) fetchLive(); };
