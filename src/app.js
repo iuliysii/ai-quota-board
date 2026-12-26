@@ -381,6 +381,7 @@ function bindUI() {
       liveFetching = false;
       liveSession++;
       liveMinGen = Math.max(liveMinGen, liveGen + 1);
+      sampledGen = {};
       livePersisted = false;
       invoke('cancel_fetch');
       localStorage.removeItem(KEY);
@@ -449,7 +450,7 @@ listen('quota-update', ({ payload: q }) => {
 // Backend runs official `agy usage` + reads the Codex session log locally,
 // then emits `live-quota`. Off by default; nothing runs until enabled.
 let liveTimer = null, liveFetching = false, liveTimeout = null, liveRetry = null;
-let liveGen = 0, liveMinGen = 1, liveSession = 0;
+let liveGen = 0, liveMinGen = 1, liveSession = 0, sampledGen = {};
 function fetchLive() {
   if (!state.settings.live) return;
   const session = liveSession;
@@ -542,6 +543,7 @@ listen('live-quota', ({ payload }) => {
     }
     liveGen = payload.gen;
   }
+  const hasGen = payload.gen > 0;
   for (const [id, q] of Object.entries(payload.providers || {})) {
     const rec = state.providers[id];
     if (!rec || rec.mode !== 'live') continue; // respect per-card data source
@@ -551,7 +553,10 @@ listen('live-quota', ({ payload }) => {
     rec.detail = q.detail || q.source || '';
     rec.stale = Boolean(q.stale);
     rec.liveError = '';
-    if (!q.stale) addSample(rec, rec.remaining);
+    if (!q.stale && (!hasGen || sampledGen[id] !== payload.gen)) {
+      addSample(rec, rec.remaining);
+      if (hasGen) sampledGen[id] = payload.gen;
+    }
   }
   const errEntries = Object.entries(payload.errors || {});
   for (const [id, err] of errEntries) {

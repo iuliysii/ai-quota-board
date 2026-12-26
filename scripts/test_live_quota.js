@@ -159,6 +159,11 @@ const nextTick = () => new Promise((r) => setTimeout(r, 10));
     await flush();
 
     assert.strictEqual(read().providers.codex.remaining, 55, 'newer gen=2 must not be dropped as stale');
+    assert.deepStrictEqual(
+      read().providers.codex.samples.map((s) => s.r),
+      [70, 55],
+      'partial + final for same gen must sample codex only once',
+    );
     assert.strictEqual(els.liveStatus.textContent, 'Updated just now', 'status must not stick on Refreshing...');
     assert.strictEqual(els.refreshLive.disabled, false, 'Refresh button must be re-enabled');
 
@@ -167,6 +172,7 @@ const nextTick = () => new Promise((r) => setTimeout(r, 10));
       payload: { gen: 1, partial: false, providers: { codex: { remaining: 10, detail: 'old' } }, errors: {} },
     });
     assert.strictEqual(read().providers.codex.remaining, 55, 'older gen=1 must be ignored');
+    assert.strictEqual(read().providers.codex.samples.length, 2, 'ignored gen=1 must not append a sample');
   }
 
   // Case 2: Live OFF -> Live ON while cancelled gen=1 is still exiting (fetch_quota returns 0).
@@ -664,6 +670,77 @@ const nextTick = () => new Promise((r) => setTimeout(r, 10));
     fireTimeout(50000);
     assert.strictEqual(els.liveStatus.textContent, 'Refresh timed out', '50s timeout must update liveStatus');
     assert.strictEqual(els.refreshLive.disabled, false, 'timeout must re-enable Refresh');
+    els.optLive.onchange({ target: { checked: false } });
+  }
+
+  // Case 14: Per-gen sampling deduplication for partial + final live-quota:
+  // - partial (codex 55) + final (codex 55 + gemini 60) on same gen records only 1 codex sample (55)
+  //   while still updating remaining/detail/stale on final and sampling gemini once.
+  // - next gen (codex 50) appends a 2nd sample, proving cross-gen sampling is not blocked.
+  // - partial stale=true does not record gen, so final stale=false on the same gen still samples.
+  // - missing or <= 0 gen bypasses deduplication (backward compatibility with legacy payloads).
+  {
+    const { els, handlers, pendingFetches, read, provider } = bootLive(true);
+    pendingFetches.shift()(1);
+    await flush();
+
+    handlers['live-quota']({
+      payload: { gen: 1, partial: true, providers: { codex: { remaining: 55, detail: 'Codex 5h' } }, errors: {} },
+    });
+    assert.strictEqual(provider('codex').samples.length, 1);
+    assert.strictEqual(provider('codex').samples[0].r, 55);
+
+    handlers['live-quota']({
+      payload: {
+        gen: 1,
+        partial: false,
+        providers: {
+          codex: { remaining: 55, detail: 'Codex 5h (final)' },
+          gemini: { remaining: 60, detail: 'Gemini weekly' },
+        },
+        errors: {},
+      },
+    });
+    assert.strictEqual(provider('codex').samples.length, 1, 'final with same gen must not double-sample codex');
+    assert.strictEqual(provider('codex').samples[0].r, 55);
+    assert.strictEqual(read().providers.codex.samples.length, 1);
+    assert.strictEqual(provider('codex').detail, 'Codex 5h (final)', 'final display fields must still update');
+    assert.strictEqual(provider('gemini').samples.length, 1, 'provider only in final must still be sampled');
+    assert.strictEqual(provider('gemini').samples[0].r, 60);
+
+    // Next gen with a new reading must append normally.
+    handlers['live-quota']({
+      payload: { gen: 2, partial: false, providers: { codex: { remaining: 50, detail: 'Codex 5h' } }, errors: {} },
+    });
+    assert.strictEqual(provider('codex').samples.length, 2, 'incremented gen must not be blocked by previous gen');
+    assert.deepStrictEqual(Array.from(provider('codex').samples, (s) => s.r), [55, 50]);
+
+    // Stale partial must not record gen, so a fresh final in the same gen still samples.
+    handlers['live-quota']({
+      payload: { gen: 3, partial: true, providers: { codex: { remaining: 48, detail: 'Codex 5h · stale', stale: true } }, errors: {} },
+    });
+    assert.strictEqual(provider('codex').samples.length, 2, 'stale partial must not sample');
+    handlers['live-quota']({
+      payload: { gen: 3, partial: false, providers: { codex: { remaining: 46, detail: 'Codex 5h', stale: false } }, errors: {} },
+    });
+    assert.strictEqual(provider('codex').samples.length, 3, 'fresh final after stale partial on same gen must sample');
+    assert.strictEqual(provider('codex').samples[2].r, 46);
+
+    // Legacy payloads without gen or with gen <= 0 must sample without deduplication.
+    handlers['live-quota']({
+      payload: { partial: false, providers: { codex: { remaining: 45, detail: 'legacy' } }, errors: {} },
+    });
+    handlers['live-quota']({
+      payload: { gen: 0, partial: false, providers: { codex: { remaining: 44, detail: 'legacy 0' } }, errors: {} },
+    });
+    handlers['live-quota']({
+      payload: { gen: -1, partial: false, providers: { codex: { remaining: 43, detail: 'legacy -1' } }, errors: {} },
+    });
+    assert.deepStrictEqual(
+      Array.from(provider('codex').samples, (s) => s.r),
+      [55, 50, 46, 45, 44, 43],
+      'missing or <= 0 gen must not deduplicate samples',
+    );
     els.optLive.onchange({ target: { checked: false } });
   }
 

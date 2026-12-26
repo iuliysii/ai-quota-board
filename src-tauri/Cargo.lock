@@ -19,7 +19,7 @@ dependencies = [
 
 [[package]]
 name = "ai-quota-board"
-version = "0.1.23"
+version = "0.1.24"
 dependencies = [
  "getrandom 0.4.4",
  "serde",
