@@ -34,6 +34,14 @@ function clipCodePoints(str, max) {
   return chars.length <= max ? str : chars.slice(0, max).join('');
 }
 
+function maybeShow() {
+  if (!tasks.size || !capsuleEnabled()) return;
+  if (!dismissed.has(taskId(pick()))) {
+    dismissed.clear();
+    invoke('show_capsule');
+  }
+}
+
 function upsert(t) {
   if (!t || !PRIORITY[t.status]) return;
   clearTimeout(hideTimer);
@@ -47,10 +55,7 @@ function upsert(t) {
   if (!prev && tasks.size >= MAX_TASKS && !evictOne(t.status, isDemo)) return; // table full of higher-priority tasks
   const since = prev && prev.status === t.status && prev.title === title ? prev.since : now;
   tasks.set(key, { ...t, demo: isDemo, source, title, since, updatedAt: now });
-  if (capsuleEnabled() && !dismissed.has(taskId(pick()))) {
-    dismissed.clear();
-    invoke('show_capsule');
-  }
+  maybeShow();
   render();
 }
 
@@ -123,7 +128,11 @@ setInterval(() => {
   for (const [k, t] of tasks) {
     if (now - (t.updatedAt ?? t.since) > (TTL[t.status] ?? RUNNING_TTL)) { tasks.delete(k); changed = true; }
   }
-  if (changed) { render(); if (!tasks.size) { dismissed.clear(); hideIfEmptySoon(); } }
+  if (changed) {
+    render();
+    if (!tasks.size) { dismissed.clear(); hideIfEmptySoon(); }
+    else maybeShow();
+  }
 }, 1000);
 
 $('capOpen').onclick = () => invoke('show_main');
@@ -139,6 +148,7 @@ if (T) {
     for (const [k, t] of tasks) if (!e.payload?.demo || t.demo) tasks.delete(k);
     render();
     if (!tasks.size) { dismissed.clear(); hideIfEmptySoon(); }
+    else maybeShow();
   });
   T.event.listen('capsule-visibility', (e) => {
     if (e.payload?.enabled === true) {

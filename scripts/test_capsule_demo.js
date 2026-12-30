@@ -13,11 +13,12 @@ function createHarness() {
   const handlers = {};
   const invoked = [];
   const store = {};
+  const intervals = [];
   let now = 1000;
   const sandbox = {
     console,
     Date: { now: () => ++now },
-    setInterval: () => 0,
+    setInterval: (fn) => { intervals.push(fn); return intervals.length; },
     clearInterval() {},
     setTimeout: () => 0,
     clearTimeout() {},
@@ -38,7 +39,14 @@ function createHarness() {
   };
   vm.createContext(sandbox);
   vm.runInContext(src, sandbox);
-  return { els, handlers, invoked, store };
+  return {
+    els,
+    handlers,
+    invoked,
+    store,
+    advance: (ms) => { now += ms; },
+    tick: () => { for (const fn of intervals) fn(); },
+  };
 }
 
 // 1. Same source ('claude'): demo must not overwrite or clear real waiting_approval task.
@@ -268,6 +276,57 @@ function createHarness() {
 
   handlers['task-update']({ payload: { source: 'claude', title: 'Build app', status: 'running', progress: 50 } });
   assert.deepStrictEqual(invoked, ['show_capsule'], 'dismissed cleared after re-enable');
+}
+
+{
+  // 7e. When dismissed high-priority A is removed by TTL expiry or demo task-clear, suppressed newcomer B must show.
+  // Case 1: TTL expiry removes dismissed A while newcomer B is still alive.
+  const { els, handlers, invoked, advance, tick } = createHarness();
+  handlers['task-update']({ payload: { source: 'claude', title: 'Approve A', status: 'waiting_approval' } });
+  assert.deepStrictEqual(invoked, ['show_capsule']);
+  invoked.length = 0;
+
+  els.capClose.onclick();
+  assert.deepStrictEqual(invoked, ['hide_capsule']);
+  invoked.length = 0;
+
+  advance(110 * 60 * 1000); // A is 110 min old (10 min left before 2h WAITING_TTL)
+  handlers['task-update']({ payload: { source: 'codex', title: 'Task B', status: 'running', progress: 30 } });
+  assert.deepStrictEqual(invoked, [], 'lower-priority B is suppressed while dismissed A is still pick');
+  assert.strictEqual(els.capTitle.textContent, 'Approve A');
+
+  advance(15 * 60 * 1000); // A is now 125 min old (> 2h TTL); B is 15 min old (< 30 min RUNNING_TTL)
+  tick();
+  assert.deepStrictEqual(invoked, ['show_capsule'], 'newcomer B must show once dismissed A expires');
+  assert.strictEqual(els.capTitle.textContent, 'Task B');
+  assert.strictEqual(els.capsule.className, 'capsule running');
+
+  // Case 2: demo task-clear removes dismissed demo A while real newcomer B was suppressed.
+  const h2 = createHarness();
+  h2.handlers['task-update']({ payload: { source: 'claude', title: 'Demo A', status: 'waiting_approval', demo: true } });
+  h2.invoked.length = 0;
+  h2.els.capClose.onclick();
+  h2.invoked.length = 0;
+
+  h2.handlers['task-update']({ payload: { source: 'codex', title: 'Real B', status: 'running', progress: 50 } });
+  assert.deepStrictEqual(h2.invoked, [], 'real B is suppressed while dismissed demo A is still pick');
+  assert.strictEqual(h2.els.capTitle.textContent, 'Demo A');
+
+  h2.handlers['task-clear']({ payload: { demo: true } });
+  assert.deepStrictEqual(h2.invoked, ['show_capsule'], 'real B must show once demo-clear removes dismissed demo A');
+  assert.strictEqual(h2.els.capTitle.textContent, 'Real B');
+  assert.strictEqual(h2.els.capsule.className, 'capsule running');
+
+  // Case 3: if B was already dismissed alongside A, removing A must not re-show B.
+  const h3 = createHarness();
+  h3.handlers['task-update']({ payload: { source: 'claude', title: 'Demo A', status: 'waiting_approval', demo: true } });
+  h3.handlers['task-update']({ payload: { source: 'codex', title: 'Real B', status: 'running', progress: 50 } });
+  h3.els.capClose.onclick();
+  h3.invoked.length = 0;
+
+  h3.handlers['task-clear']({ payload: { demo: true } });
+  assert.deepStrictEqual(h3.invoked, [], 'already-dismissed B must remain suppressed when A is cleared');
+  assert.strictEqual(h3.els.capTitle.textContent, 'Real B');
 }
 
 console.log('capsule demo isolation ok');
