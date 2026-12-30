@@ -200,4 +200,74 @@ function createHarness() {
   assert.strictEqual(JSON.parse(store['qb.v1']).settings.capsule, false);
 }
 
+// 7. Closing the capsule suppresses same-task heartbeats until status/task/clear changes.
+{
+  // 7a. Same task heartbeat (progress change) after close must not re-show, while status change must re-show.
+  const { els, handlers, invoked } = createHarness();
+  handlers['task-update']({ payload: { source: 'claude', title: 'Build app', status: 'running', progress: 40 } });
+  assert.deepStrictEqual(invoked, ['show_capsule']);
+  invoked.length = 0;
+
+  els.capClose.onclick();
+  assert.deepStrictEqual(invoked, ['hide_capsule']);
+  invoked.length = 0;
+
+  handlers['task-update']({ payload: { source: 'claude', title: 'Build app', status: 'running', progress: 44 } });
+  assert.deepStrictEqual(invoked, [], 'same-task heartbeat after close must not invoke show_capsule');
+  assert.strictEqual(els.capSub.textContent, 'claude · Running · 44%', 'DOM still updates silently on heartbeat');
+
+  // Lower-priority newcomer that does not change pick() must not disturb the closed capsule.
+  handlers['task-update']({ payload: { source: 'codex', title: 'Done lint', status: 'completed', progress: 100 } });
+  assert.deepStrictEqual(invoked, [], 'lower-priority newcomer must not re-show closed capsule');
+
+  // Status transition to waiting_approval must re-show and clear dismissed.
+  handlers['task-update']({ payload: { source: 'claude', title: 'Build app', status: 'waiting_approval' } });
+  assert.deepStrictEqual(invoked, ['show_capsule'], 'status change to waiting_approval must re-show capsule');
+  assert.strictEqual(els.capsule.className, 'capsule waiting_approval');
+}
+
+{
+  // 7b. After close, a new source task becoming pick() must re-show.
+  const { els, handlers, invoked } = createHarness();
+  handlers['task-update']({ payload: { source: 'claude', title: 'Task A', status: 'running', progress: 20 } });
+  invoked.length = 0;
+
+  els.capClose.onclick();
+  invoked.length = 0;
+
+  handlers['task-update']({ payload: { source: 'codex', title: 'Task B', status: 'running', progress: 10 } });
+  assert.deepStrictEqual(invoked, ['show_capsule'], 'new source task becoming pick must re-show capsule');
+  assert.strictEqual(els.capTitle.textContent, 'Task B');
+}
+
+{
+  // 7c. After close, task-clear followed by the same task must re-show.
+  const { els, handlers, invoked } = createHarness();
+  handlers['task-update']({ payload: { source: 'claude', title: 'Build app', status: 'running', progress: 40 } });
+  invoked.length = 0;
+
+  els.capClose.onclick();
+  assert.deepStrictEqual(invoked, ['hide_capsule']);
+  invoked.length = 0;
+
+  handlers['task-clear']({ payload: {} });
+  handlers['task-update']({ payload: { source: 'claude', title: 'Build app', status: 'running', progress: 40 } });
+  assert.deepStrictEqual(invoked, ['show_capsule'], 'same task after task-clear must re-show capsule');
+}
+
+{
+  // 7d. After close, re-enabling capsule via capsule-visibility clears dismissed and re-shows.
+  const { els, handlers, invoked } = createHarness();
+  handlers['task-update']({ payload: { source: 'claude', title: 'Build app', status: 'running', progress: 40 } });
+  els.capClose.onclick();
+  invoked.length = 0;
+
+  handlers['capsule-visibility']({ payload: { enabled: true } });
+  assert.deepStrictEqual(invoked, ['show_capsule'], 're-enabling capsule must re-show dismissed task');
+  invoked.length = 0;
+
+  handlers['task-update']({ payload: { source: 'claude', title: 'Build app', status: 'running', progress: 50 } });
+  assert.deepStrictEqual(invoked, ['show_capsule'], 'dismissed cleared after re-enable');
+}
+
 console.log('capsule demo isolation ok');

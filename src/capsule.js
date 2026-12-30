@@ -14,7 +14,12 @@ const WAITING_TTL = 2 * 60 * 60 * 1000; // waiting_approval is kept longest, but
 const MAX_TASKS = 32; // bound the table: hook sources are arbitrary strings
 const TTL = { completed: COMPLETED_TTL, running: RUNNING_TTL, waiting_approval: WAITING_TTL };
 const tasks = new Map(); // (real|demo):source -> task
+const dismissed = new Set(); // taskId() snapshots suppressed by closing the capsule
 let hideTimer = null;
+
+function taskId(t) {
+  return JSON.stringify([t.demo ? 'demo' : 'real', t.source, t.status, t.title]);
+}
 
 function capsuleEnabled() {
   try { return JSON.parse(localStorage.getItem('qb.v1') || '{}')?.settings?.capsule !== false; } catch { return true; }
@@ -42,7 +47,10 @@ function upsert(t) {
   if (!prev && tasks.size >= MAX_TASKS && !evictOne(t.status, isDemo)) return; // table full of higher-priority tasks
   const since = prev && prev.status === t.status && prev.title === title ? prev.since : now;
   tasks.set(key, { ...t, demo: isDemo, source, title, since, updatedAt: now });
-  if (capsuleEnabled()) invoke('show_capsule');
+  if (capsuleEnabled() && !dismissed.has(taskId(pick()))) {
+    dismissed.clear();
+    invoke('show_capsule');
+  }
   render();
 }
 
@@ -115,25 +123,32 @@ setInterval(() => {
   for (const [k, t] of tasks) {
     if (now - (t.updatedAt ?? t.since) > (TTL[t.status] ?? RUNNING_TTL)) { tasks.delete(k); changed = true; }
   }
-  if (changed) { render(); if (!tasks.size) hideIfEmptySoon(); }
+  if (changed) { render(); if (!tasks.size) { dismissed.clear(); hideIfEmptySoon(); } }
 }, 1000);
 
 $('capOpen').onclick = () => invoke('show_main');
-$('capClose').onclick = () => invoke('hide_capsule');
+$('capClose').onclick = () => {
+  dismissed.clear();
+  for (const t of tasks.values()) dismissed.add(taskId(t));
+  invoke('hide_capsule');
+};
 
 if (T) {
   T.event.listen('task-update', (e) => upsert(e.payload));
   T.event.listen('task-clear', (e) => {
     for (const [k, t] of tasks) if (!e.payload?.demo || t.demo) tasks.delete(k);
     render();
-    if (!tasks.size) hideIfEmptySoon();
+    if (!tasks.size) { dismissed.clear(); hideIfEmptySoon(); }
   });
   T.event.listen('capsule-visibility', (e) => {
-    if (e.payload?.enabled === true && tasks.size) {
-      clearTimeout(hideTimer);
-      hideTimer = null;
-      render();
-      invoke('show_capsule');
+    if (e.payload?.enabled === true) {
+      dismissed.clear();
+      if (tasks.size) {
+        clearTimeout(hideTimer);
+        hideTimer = null;
+        render();
+        invoke('show_capsule');
+      }
     }
   });
 }
