@@ -259,4 +259,32 @@ const { etaText, withFrozenNow } = boot();
   assert.strictEqual(samplesOf('claude').length, 2, 'rendering card must not drop stale samples');
 }
 
+// 8. Quota jump gate (e.g. stale live reading jumped to 100% after window reset
+//    without calling addSample): suppress pre-reset projection when remaining
+//    exceeds the last sample by > 1, while preserving projection for <= +1 jitter.
+{
+  const now = Date.now();
+  const samples = [
+    { t: now - 35 * MIN, r: 60 },
+    { t: now - 5 * MIN, r: 50 },
+  ];
+
+  const jumped = etaText({ remaining: 100, resetAt: null, samples }, 'live');
+  assertEta(jumped, COLLECTING, 'remaining jumping to 100 over 60->50 samples with resetAt=null must be suppressed');
+  assert.ok(!jumped.cls.includes('warn'), `jumped remaining must not carry warn class, got: "${jumped.cls}"`);
+  assert.strictEqual(samples.length, 2, 'jump gate must not mutate stored samples');
+
+  const justOver = etaText({ remaining: 51.1, resetAt: null, samples }, 'live');
+  assertEta(justOver, COLLECTING, 'remaining > last.r + 1 must be suppressed');
+  assert.ok(!justOver.cls.includes('warn'), `just-over jump must not carry warn class, got: "${justOver.cls}"`);
+
+  const atBoundary = etaText({ remaining: 51, resetAt: null, samples }, 'live');
+  assert.strictEqual(atBoundary.cls, 'warn', 'remaining === last.r + 1 must still project');
+  assert.match(atBoundary.text, /^Burn 20\.0%\/h · empty in ~/, `remaining === last.r + 1 must project empty in, got: ${atBoundary.text}`);
+
+  const withinOne = etaText({ remaining: 50.5, resetAt: null, samples }, 'live');
+  assert.strictEqual(withinOne.cls, 'warn', 'remaining within +1 of last sample must still project');
+  assert.match(withinOne.text, /^Burn 20\.0%\/h · empty in ~/, `remaining within +1 must project empty in, got: ${withinOne.text}`);
+}
+
 console.log('test_eta_stale: ok');

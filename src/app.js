@@ -143,8 +143,10 @@ function etaText(v, mode) {
   const now = Date.now();
   const suppressed = { text: mode === 'manual' ? 'Burn rate: calibrate again later for an ETA' : 'Burn rate: collecting samples...', cls: '' };
   if (v.resetAt && v.resetAt <= now) return suppressed;
-  if (clamp(v.remaining, 0, 100) <= 0) return { text: 'Quota exhausted', cls: 'warn' };
+  const rem = clamp(v.remaining, 0, 100);
+  if (rem <= 0) return { text: 'Quota exhausted', cls: 'warn' };
   const s = (v.samples || []).filter((x) => now - x.t <= 6 * HOUR);
+  if (s.length && rem > s.at(-1).r + 1) return suppressed;
   if (s.length >= 2 && now - s.at(-1).t > s.at(-1).t - s[0].t) return suppressed;
   const rate = burnRate(s);
   if (rate == null) return suppressed;
