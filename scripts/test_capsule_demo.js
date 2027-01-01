@@ -15,9 +15,10 @@ function createHarness() {
   const store = {};
   const intervals = [];
   let now = 1000;
+  let frozen = false;
   const sandbox = {
     console,
-    Date: { now: () => ++now },
+    Date: { now: () => (frozen ? now : ++now) },
     setInterval: (fn) => { intervals.push(fn); return intervals.length; },
     clearInterval() {},
     setTimeout: () => 0,
@@ -44,6 +45,7 @@ function createHarness() {
     handlers,
     invoked,
     store,
+    freeze: (v = true) => { frozen = v; },
     advance: (ms) => { now += ms; },
     tick: () => { for (const fn of intervals) fn(); },
   };
@@ -327,6 +329,37 @@ function createHarness() {
   h3.handlers['task-clear']({ payload: { demo: true } });
   assert.deepStrictEqual(h3.invoked, [], 'already-dismissed B must remain suppressed when A is cleared');
   assert.strictEqual(h3.els.capTitle.textContent, 'Real B');
+}
+
+// 8. Same-millisecond tie-breaking: later arrival wins via seq, and heartbeats preserve seq.
+{
+  const { els, handlers, freeze, advance } = createHarness();
+  freeze(true);
+
+  handlers['task-update']({ payload: { source: 'claude', title: 'Task A', status: 'running', progress: 10 } });
+  assert.strictEqual(els.capTitle.textContent, 'Task A');
+
+  handlers['task-update']({ payload: { source: 'codex', title: 'Task B', status: 'running', progress: 20 } });
+  assert.strictEqual(els.capTitle.textContent, 'Task B', 'later same-priority task in same ms must win pick()');
+  assert.strictEqual(els.capCount.textContent, '+1');
+
+  // Heartbeat for earlier task (same status & title) in same ms must keep original seq and not preempt Task B.
+  handlers['task-update']({ payload: { source: 'claude', title: 'Task A', status: 'running', progress: 30 } });
+  assert.strictEqual(els.capTitle.textContent, 'Task B', 'heartbeat in same ms must not steal pick()');
+
+  // Heartbeat for earlier task at a later ms must also keep original since & seq and not preempt Task B.
+  advance(500);
+  handlers['task-update']({ payload: { source: 'claude', title: 'Task A', status: 'running', progress: 50 } });
+  assert.strictEqual(els.capTitle.textContent, 'Task B', 'heartbeat at later ms must not steal pick()');
+
+  // Changing title in the same ms resets since=now and allocates a new seq, winning pick().
+  const h2 = createHarness();
+  h2.freeze(true);
+  h2.handlers['task-update']({ payload: { source: 'claude', title: 'Task A', status: 'running' } });
+  h2.handlers['task-update']({ payload: { source: 'codex', title: 'Task B', status: 'running' } });
+  assert.strictEqual(h2.els.capTitle.textContent, 'Task B');
+  h2.handlers['task-update']({ payload: { source: 'claude', title: 'Task A v2', status: 'running' } });
+  assert.strictEqual(h2.els.capTitle.textContent, 'Task A v2', 'title change in same ms must allocate new seq and win pick()');
 }
 
 console.log('capsule demo isolation ok');

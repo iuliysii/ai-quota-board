@@ -16,6 +16,7 @@ const TTL = { completed: COMPLETED_TTL, running: RUNNING_TTL, waiting_approval: 
 const tasks = new Map(); // (real|demo):source -> task
 const dismissed = new Set(); // taskId() snapshots suppressed by closing the capsule
 let hideTimer = null;
+let nextSeq = 0;
 
 function taskId(t) {
   return JSON.stringify([t.demo ? 'demo' : 'real', t.source, t.status, t.title]);
@@ -53,8 +54,10 @@ function upsert(t) {
   const key = `${isDemo ? 'demo' : 'real'}:${source}`; // real and demo namespaces are disjoint for any source
   const prev = tasks.get(key);
   if (!prev && tasks.size >= MAX_TASKS && !evictOne(t.status, isDemo)) return; // table full of higher-priority tasks
-  const since = prev && prev.status === t.status && prev.title === title ? prev.since : now;
-  tasks.set(key, { ...t, demo: isDemo, source, title, since, updatedAt: now });
+  const sameState = Boolean(prev && prev.status === t.status && prev.title === title);
+  const since = sameState ? prev.since : now;
+  const seq = sameState ? prev.seq : ++nextSeq;
+  tasks.set(key, { ...t, demo: isDemo, source, title, since, seq, updatedAt: now });
   maybeShow();
   render();
 }
@@ -87,7 +90,7 @@ function pick() {
   let best = null;
   for (const t of tasks.values()) {
     const d = best ? PRIORITY[t.status] - PRIORITY[best.status] : 1;
-    if (d > 0 || (d === 0 && t.since > best.since)) best = t;
+    if (d > 0 || (d === 0 && (t.since > best.since || (t.since === best.since && t.seq > best.seq)))) best = t;
   }
   return best;
 }
