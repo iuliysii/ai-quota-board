@@ -9,6 +9,8 @@
 //    (must not report "Quota exhausted" for a past window).
 // 5. Suppression reuses existing copy for manual vs non-manual modes without
 //    mutating stored samples.
+// 9. Downward jump gate (remaining < last sample - 1, e.g. stale live drop)
+//    suppresses fake ETA / "likely exhausted" while keeping <= 1 drops.
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
@@ -285,6 +287,36 @@ const { etaText, withFrozenNow } = boot();
   const withinOne = etaText({ remaining: 50.5, resetAt: null, samples }, 'live');
   assert.strictEqual(withinOne.cls, 'warn', 'remaining within +1 of last sample must still project');
   assert.match(withinOne.text, /^Burn 20\.0%\/h · empty in ~/, `remaining within +1 must project empty in, got: ${withinOne.text}`);
+}
+
+// 9. Downward jump gate (e.g. stale live reading dropped below the last sample
+//    without calling addSample): suppress fake ETA / "likely exhausted" when
+//    remaining falls below last.r - 1, while preserving projection for <= 1 drop.
+{
+  const now = Date.now();
+  const samples = [
+    { t: now - 90 * MIN, r: 80 },
+    { t: now - 30 * MIN, r: 50 },
+  ];
+  const snapshot = samples.map((s) => ({ ...s }));
+
+  const dropped20 = etaText({ remaining: 20, resetAt: now + 10 * HOUR, samples }, 'live');
+  assertEta(dropped20, COLLECTING, 'remaining dropping to 20 below 80->50 samples must be suppressed');
+  assert.ok(!dropped20.text.includes('likely exhausted'), 'dropped remaining=20 must not report likely exhausted');
+
+  const dropped10 = etaText({ remaining: 10, resetAt: now + 10 * HOUR, samples }, 'live');
+  assertEta(dropped10, COLLECTING, 'remaining dropping to 10 below 80->50 samples must be suppressed');
+  assert.ok(!dropped10.text.includes('likely exhausted'), 'dropped remaining=10 must not report likely exhausted');
+
+  const atBoundary = etaText({ remaining: 49, resetAt: now + 10 * HOUR, samples }, 'live');
+  assert.strictEqual(atBoundary.cls, 'warn', 'remaining === last.r - 1 must still project');
+  assert.match(atBoundary.text, /^Burn 30\.0%\/h · empty in ~/, `remaining === last.r - 1 must project Burn 30.0%/h, got: ${atBoundary.text}`);
+
+  const withinOne = etaText({ remaining: 49.5, resetAt: now + 10 * HOUR, samples }, 'live');
+  assert.strictEqual(withinOne.cls, 'warn', 'remaining within -1 of last sample must still project');
+  assert.match(withinOne.text, /^Burn 30\.0%\/h · empty in ~/, `remaining within -1 must project Burn 30.0%/h, got: ${withinOne.text}`);
+
+  assert.deepStrictEqual(samples, snapshot, 'downward jump gate must not mutate stored samples');
 }
 
 console.log('test_eta_stale: ok');
